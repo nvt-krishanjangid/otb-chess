@@ -1,0 +1,14 @@
+All recordings from freesound.org, Creative Commons Zero (public domain); trimmed, filtered and level-matched.
+place-1..7   366065 "chess pieces.wav" by simone_ds
+place-8..10  733927 "Chess Pieces Move (Close)" by JJTaynos
+capture-*    629182 "Chess_foley_1.mp3" by Amatsuuu
+press-*      733931 "CLOCK PRESS Far-T002" by JJTaynos
+topple-*     755250 "Chess Pieces Drop" by IENBA
+bell-alt     221515, mate-chord 528025, fire-loop 81801
+
+Background sound, all Freesound, CC0 1.0, cut, filtered and looped:
+hall-room.m4a: 138259 by Hupguy. hall-people.m4a: 708407 by Group39.
+park-birds.m4a: 234315 by nick121087. park-air.m4a: 818189 by Ultra-Edward.
+
+Play-fighting, Freesound, CC0 1.0, trimmed:
+slap-1.wav: 368298 by radioactive_blueberry. oh-f.wav: 242692 by Reitanna. oh-m.wav: 436108 by DrFortyseven.

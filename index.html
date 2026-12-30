@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#140e09">
+<meta name="description" content="Chess across a real table, with a clock to hit. Play a bot, a friend by link, or a second person.">
+<title>Chess at the table</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
+</script>
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<canvas id="table" tabindex="0" role="application"
+  aria-label="Chess table. Arrow keys move the cursor, Enter picks up and puts down a piece, Escape cancels, Space presses the clock, S slaps."
+  aria-describedby="status"></canvas>
+<div class="vignette" aria-hidden="true"></div>
+
+<div id="hud" hidden>
+  <dl class="chips">
+    <div class="chip" id="chip-top"><dt></dt><dd role="timer"></dd></div>
+    <div class="chip" id="chip-bottom"><dt></dt><dd role="timer"></dd></div>
+  </dl>
+  <button type="button" id="menu-button" aria-expanded="false" aria-controls="menu">Menu</button>
+  <button type="button" id="slap" aria-keyshortcuts="S" hidden>Slap</button>
+  <section id="menu" class="card" aria-label="Game menu" hidden>
+    <h2>Moves</h2>
+    <ol id="moves" tabindex="0" aria-label="Move list"></ol>
+    <label class="switch"><input type="checkbox" id="opt-sound" checked> Sound</label>
+    <label class="switch"><input type="checkbox" data-pref="background" checked> Background sound</label>
+    <label class="switch"><input type="checkbox" data-pref="antics" checked> Play-fighting</label>
+    <label class="switch"><input type="checkbox" data-pref="autoPress"> Automatic clock press</label>
+    <label class="switch" id="row-turn"><input type="checkbox" id="opt-turn" checked> Turn the view to the player to move</label>
+    <label class="switch"><input type="checkbox" id="opt-spectator"> Side view of the table</label>
+    <p class="note">Drag up on the table or room to look from above, down to sit back. Side view is separate.</p>
+    <div class="row">
+      <button type="button" id="offer">Offer draw</button>
+      <button type="button" id="resign">Resign</button>
+    </div>
+  </section>
+  <div id="notice" class="card" role="group" aria-labelledby="notice-text" hidden>
+    <p id="notice-text"></p>
+    <div class="row"></div>
+  </div>
+  <div class="foot">
+    <p id="status"></p>
+    <div class="row">
+      <button type="button" id="claim" hidden>Claim draw</button>
+      <button type="button" id="press" class="primary" hidden>Press clock</button>
+    </div>
+  </div>
+</div>
+
+<form id="setup" class="panel">
+  <h1>Chess at the table</h1>
+  <fieldset><legend>Opponent</legend>
+    <div class="seg">
+      <label><input type="radio" name="opponent" value="bot" checked><span>Bot<small>about 1300</small></span></label>
+      <label><input type="radio" name="opponent" value="link"><span>Challenge<small>by link</small></span></label>
+      <label><input type="radio" name="opponent" value="two"><span>Two players<small>here</small></span></label>
+    </div>
+  </fieldset>
+  <fieldset id="field-side"><legend>Your side</legend>
+    <div class="seg">
+      <label><input type="radio" name="side" value="w" checked><span>White</span></label>
+      <label><input type="radio" name="side" value="b"><span>Black</span></label>
+      <label><input type="radio" name="side" value="random"><span>Random</span></label>
+    </div>
+  </fieldset>
+  <fieldset><legend>Minutes each</legend>
+    <div class="seg">
+      <label><input type="radio" name="minutes" value="3"><span>3</span></label>
+      <label><input type="radio" name="minutes" value="5" checked><span>5</span></label>
+      <label><input type="radio" name="minutes" value="10"><span>10</span></label>
+    </div>
+  </fieldset>
+  <fieldset><legend>Increment, seconds a move</legend>
+    <div class="seg">
+      <label><input type="radio" name="inc" value="0" checked><span>None</span></label>
+      <label><input type="radio" name="inc" value="2"><span>+2</span></label>
+      <label><input type="radio" name="inc" value="3"><span>+3</span></label>
+      <label><input type="radio" name="inc" value="5"><span>+5</span></label>
+    </div>
+  </fieldset>
+  <fieldset id="field-place"><legend>Where</legend><div class="seg" id="places"></div></fieldset>
+  <label class="switch"><input type="checkbox" data-pref="autoPress"> Automatic clock press</label>
+  <p class="note" id="ip-note" hidden>The other player and the connection servers (PeerJS, Google) can see your IP address, and play may be relayed.</p>
+  <button type="submit" id="start" class="primary" disabled>Setting the table</button>
+  <progress id="progress" max="1" value="0" aria-label="Loading the table"></progress>
+  <details class="credits">
+    <summary>Credits</summary>
+    <p>Chess engine: <a href="https://github.com/nmrugg/stockfish.js/tree/v19.0.2" target="_blank" rel="noopener">Stockfish.js 19.0.2 (source)</a>, GPL-3.0 (<a href="vendor/stockfish/Copying.txt" target="_blank">licence</a>). Rules: chess.js (<a href="vendor/chess.js.LICENSE" target="_blank">licence</a>). Connection: PeerJS (<a href="vendor/peerjs.LICENSE" target="_blank">licence</a>). 3D: three.js (<a href="vendor/three/LICENSE" target="_blank">licence</a>). Chess set, furniture and room: Poly Haven. Players: Microsoft Rocketbox, MIT. <a href="assets/CREDITS.txt" target="_blank">Model and photograph credits</a>. <a href="assets/audio/CREDITS.txt" target="_blank">Recordings</a>.</p>
+  </details>
+</form>
+
+<section id="card" class="panel" aria-labelledby="card-title" hidden>
+  <h2 id="card-title" tabindex="-1"></h2>
+  <p id="card-text"></p>
+  <div id="card-link" hidden>
+    <label for="link">Send this link to your opponent</label>
+    <input id="link" readonly>
+  </div>
+  <p class="note" id="card-note"></p>
+  <div class="row" id="card-actions"></div>
+</section>
+
+<div id="promotion" class="card" role="dialog" aria-label="Promote to: Q, R, B or N. Escape puts the pawn back." hidden>
+  <button type="button" data-piece="q">Queen</button>
+  <button type="button" data-piece="r">Rook</button>
+  <button type="button" data-piece="b">Bishop</button>
+  <button type="button" data-piece="n">Knight</button>
+</div>
+
+<dialog id="result" class="card" aria-labelledby="result-title">
+  <h2 id="result-title"></h2>
+  <p id="result-reason"></p>
+  <div class="row">
+    <button type="button" id="rematch" class="primary">Rematch</button>
+    <button type="button" id="new-game">New game</button>
+  </div>
+</dialog>
+
+<p id="say" class="sr" aria-live="polite"></p>
+<p id="shout" class="sr" aria-live="assertive"></p>
+<noscript><p class="panel">This game needs JavaScript.</p></noscript>
+</body>
+</html>

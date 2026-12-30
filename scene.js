@@ -1,0 +1,2201 @@
+// Renderer, room, light, board, clock, camera and the public view (see docs/interfaces.md).
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { GroundedSkybox } from 'three/addons/objects/GroundedSkybox.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import {
+  Person, fitView, framePoints, clockAt, arrange, BOARD, SEAT, minJerk, goHome, playMove, playQuick, playOwnPromotion,
+  playPress, playHandshake, solveShake, playSlap, retreat, worldPos,
+} from './players.js';
+import { PLACES, PEOPLE, DEFAULT_PLACE, DEFAULT_PEOPLE } from './catalog.js';
+
+const { square: SQ, half: HALF, top: TOP } = BOARD;
+const TABLE = 0.76;
+const TIERS = {
+  high: { dpr: [1.5, 1.35, 1.2, 1.1, 1.0], post: true, ao: true, shadow: 2048 },
+  medium: { dpr: [1.25, 1.1, 1.0], post: true, ao: false, shadow: 2048 },
+  low: { dpr: [1.5, 1.25, 1.0], post: false, ao: false, shadow: 1024 },
+};
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const UP = V(0, 1, 0);
+const clamp = THREE.MathUtils.clamp;
+const rad = THREE.MathUtils.degToRad;
+const smooth = (a, b, x) => THREE.MathUtils.smoothstep(x, a, b);
+const other = (c) => (c === 'w' ? 'b' : 'w');
+
+// who sits where: the human at +z, the opponent at -z, each pressing the clock with the hand on its side
+const SEATS = {
+  near: { fwdZ: -1, z: SEAT.nearZ, hand: 'R', restZ: 0.458 },
+  far: { fwdZ: 1, z: -SEAT.farZ, hand: 'L', restZ: -0.458 },
+};
+const entryOf = (list, id, fallback) => list.find((e) => e.id === id) || list.find((e) => e.id === fallback);
+
+function canvasTexture(size, draw, srgb = true) {
+  const c = document.createElement('canvas');
+  [c.width, c.height] = Array.isArray(size) ? size : [size, size];
+  draw(c.getContext('2d'), c.width, c.height);
+  const t = new THREE.CanvasTexture(c);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+const radial = (stops) => canvasTexture(128, (g, w) => {
+  const r = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  for (const [at, colour] of stops) r.addColorStop(at, colour);
+  g.fillStyle = r;
+  g.fillRect(0, 0, w, w);
+});
+
+// ---------------------------------------------------------------- assets
+
+const url = (path) => new URL(path, import.meta.url).href;
+
+/** The two files of a place: its photograph (half size on a phone) and its light. */
+async function loadPlace(entry, small, onProgress = () => {}) {
+  const [photo, light] = await Promise.allSettled([
+    new THREE.TextureLoader().loadAsync(url((small && entry.photoLow) || entry.photo)),
+    new HDRLoader().loadAsync(url(entry.light), (e) => { if (e.total) onProgress(e.loaded / e.total); }),
+  ]);
+  if (photo.status !== 'fulfilled' || light.status !== 'fulfilled') {
+    photo.value?.dispose();
+    throw photo.reason || light.reason;
+  }
+  return { entry, photo: photo.value, light: light.value };
+}
+
+async function loadAssets(onProgress, small, place, people) {
+  const sizes = { set: 3.4, near: 4, far: 4.2, place: 1.8 };
+  const done = Object.fromEntries(Object.keys(sizes).map((k) => [k, 0]));
+  const total = Object.values(sizes).reduce((a, b) => a + b);
+  const report = () => onProgress(Math.min(0.95, (Object.keys(sizes).reduce((a, k) => a + done[k] * sizes[k], 0) / total) * 0.95));
+  const track = (key, promise) => promise.then((out) => { done[key] = 1; report(); return out; });
+  const gltf = new GLTFLoader();
+  const model = small ? '.low.glb' : '.glb'; // phones download half-size textures
+  const load = (key, file) => track(key, gltf.loadAsync(url(`./assets/${file}${model}`), (e) => {
+    if (e.total) { done[key] = e.loaded / e.total; report(); }
+  }));
+  const room = (entry) => loadPlace(entry, small, (f) => { done.place = f * 0.9; report(); });
+  const [set, near, far, first] = await Promise.all([
+    load('set', 'set'), load('near', people.near.file), load('far', people.far.file),
+    // a place that will not load is not the end of the game: the living room is tried next
+    track('place', room(place).catch((error) => {
+      if (place.id === DEFAULT_PLACE) throw error;
+      console.warn(error);
+      return room(entryOf(PLACES, DEFAULT_PLACE));
+    })),
+  ]);
+  return { set, near, far, first };
+}
+
+// ---------------------------------------------------------------- materials
+
+const dressed = new Map();
+function dress(mesh, fn) {
+  const old = mesh.material;
+  if (!dressed.has(old)) {
+    const next = fn(old);
+    dressed.set(old, next);
+    dressed.set(next, next);
+  }
+  mesh.material = dressed.get(old);
+}
+
+const physical = (old, extra) => Object.assign(new THREE.MeshPhysicalMaterial({
+  name: old.name, map: old.map, normalMap: old.normalMap, roughnessMap: old.roughnessMap,
+  roughness: old.roughnessMap ? 1 : old.roughness, metalness: old.metalness, color: old.color,
+}), extra);
+
+/**
+ * The player's own sleeve and hand thin out where they would cover a square that matters.
+ * Alpha-to-coverage keeps it order independent.
+ */
+/**
+ * The own arm: where it covers the board it turns see-through while the hand is working, except the
+ * hand on the man. Near the shoulder it dissolves, so no torn geometry is ever seen.
+ */
+function seeThrough(material) {
+  const uniforms = {
+    uFade: { value: 0 }, uSolid: { value: 0 }, uGrip: { value: new THREE.Vector3() },
+    uShoulder: { value: [new THREE.Vector3(), new THREE.Vector3()] }, uCut: { value: 0 }, uMeasure: { value: 0 },
+  };
+  material.transparent = true;
+  material.forceSinglePass = true;
+  material.onBeforeCompile = (s) => {
+    Object.assign(s.uniforms, uniforms);
+    s.fragmentShader = s.fragmentShader
+      .replace('void main() {', `uniform vec3 uGrip, uShoulder[2];
+uniform float uFade, uSolid, uCut, uMeasure;
+// does the eye's ray through this point of the arm go on to meet the board (at height y)?
+float overBoard(vec3 ray, float y, float farthest) {
+  if (ray.y >= 0.0) return 0.0;
+  vec2 p = cameraPosition.xz + ray.xz * ((y - cameraPosition.y) / ray.y);
+  // thins out over the frame and the table beside it, so there is no edge to see
+  return (1.0 - smoothstep(0.279, 0.35, max(abs(p.x), abs(p.y)))) * (1.0 - smoothstep(farthest - 0.04, farthest + 0.04, p.y * sign(cameraPosition.z)));
+}
+void main() {`)
+      .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+        vec3 at = -vViewPosition;
+        float keep = 1.0;
+        if (uFade > 0.0) {
+          vec3 ray = at * mat3(viewMatrix); // from view space back to the world
+          // the board itself, plus the heads of the far ranks which stand above its far edge
+          float cover = max(overBoard(ray, ${TOP.toFixed(4)}, 1.0), overBoard(ray, ${(TOP + 0.08).toFixed(4)}, -0.17));
+          // the hand on the man stays solid and thins out along the wrist into the sleeve
+          float hand = uSolid * (1.0 - smoothstep(0.12, 0.21, distance(at, uGrip)));
+          float thin = uFade * cover * (1.0 - hand);
+          // about a third through the middle, denser toward the outline so it still reads as a hand
+          float rim = 1.0 - abs(dot(normal, normalize(vViewPosition)));
+          keep = mix(1.0, 0.36 + 0.38 * rim * rim, thin);
+          float pale = smoothstep(0.25, 0.65, dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114)));
+          gl_FragColor.rgb *= 1.0 - 0.6 * thin * pale; // a white cuff must not glow through
+        }
+        if (uCut > 0.0) {
+          float near = min(distance(at, uShoulder[0]), distance(at, uShoulder[1]));
+          keep *= smoothstep(uCut, uCut + 0.04, near) * smoothstep(0.13, 0.19, length(at));
+        }
+        if (keep < 0.02) discard;
+        gl_FragColor.a = keep;
+        if (uMeasure > 0.5) gl_FragColor.rgb = vec3(1.0);`);
+  };
+  material.customProgramCacheKey = () => 'see-through';
+  return uniforms;
+}
+
+/** A depth pass drawn just before the arm, so a see-through arm shows one surface, not its insides. */
+function depthFirst(mesh) {
+  const under = new THREE.SkinnedMesh(mesh.geometry, new THREE.MeshBasicMaterial({
+    colorWrite: false, transparent: true, side: THREE.DoubleSide, forceSinglePass: true,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  }));
+  under.name = 'prepass';
+  under.bind(mesh.skeleton, mesh.bindMatrix);
+  under.position.copy(mesh.position);
+  under.quaternion.copy(mesh.quaternion);
+  under.scale.copy(mesh.scale);
+  under.frustumCulled = false;
+  under.visible = false;
+  under.renderOrder = 8; // after the board marks, so they show through the arm
+  mesh.renderOrder = 9;
+  mesh.parent.add(under);
+  return under;
+}
+
+function dressPeople(person) {
+  for (const [part, mesh] of Object.entries(person.parts)) {
+    dress(mesh, (old) => {
+      if (part === 'head') {
+        const skin = physical(old, { specularIntensity: 0.55 });
+        skin.normalScale.multiplyScalar(0.4); // at full strength the frown lines read as dirt between the brows
+        return skin;
+      }
+      if (part === 'eyes') {
+        return physical(old, { roughness: 0.6, roughnessMap: null, clearcoat: 1, clearcoatRoughness: 0.03, specularIntensity: 0.4 });
+      }
+      if (part === 'hair') {
+        // blended, not cut out: the soft edge covers the unpainted scalp under the cards
+        return physical(old, { transparent: true, depthWrite: false, alphaTest: 0.02, side: THREE.DoubleSide, specularIntensity: 0.15, roughness: 0.85 });
+      }
+      const m = physical(old, { sheen: 0.35, sheenColor: new THREE.Color(0.2, 0.19, 0.18), sheenRoughness: 0.75, specularIntensity: 0.25 });
+      if (m.normalMap) m.normalScale.multiplyScalar(1.6); // keep the folds readable
+      if (part === 'arms') m.side = THREE.DoubleSide;
+      return m;
+    });
+  }
+  return seeThrough(person.parts.arms.material);
+}
+
+/** Her scalp is a smooth shell painted dark, so it ends in a helmet's edge. A few thin, broken
+ *  layers over the dark part of it, strands running front to back, give the edge and the hairline
+ *  some air. `eye` is the eye height and depth in the head's bind pose. */
+function fuzz(head, eye) {
+  return [1, 2, 3, 4].map((layer) => {
+    const material = new THREE.MeshPhysicalMaterial({ map: head.material.map, color: 0xb0b0b0, roughness: 1, specularIntensity: 0.06, transparent: true, depthWrite: false });
+    material.onBeforeCompile = (shader) => {
+      shader.vertexShader = `varying vec3 vBind;\n${shader.vertexShader}`.replace('#include <begin_vertex>',
+        `#include <begin_vertex>\n vBind = position;\n transformed += normalize(objectNormal) * ${(layer * 0.0014).toFixed(4)};`);
+      shader.fragmentShader = `varying vec3 vBind;\n${shader.fragmentShader}`.replace('#include <map_fragment>', `#include <map_fragment>
+        float strand = fract(sin(dot(floor(vBind * vec3(1100.0, 1100.0, 190.0)), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float scalp = max(step(${(eye.y + 0.04).toFixed(4)}, vBind.y), step(vBind.z, ${(eye.z - 0.075).toFixed(4)}) * step(${(eye.y - 0.06).toFixed(4)}, vBind.y));
+        scalp *= 1.0 - smoothstep(0.012, 0.035, dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        if (strand > ${(0.62 - layer * 0.11).toFixed(3)} || scalp < 0.05) discard;
+        // mostly where the scalp is seen edge on: face on, the layers would only read as grain
+        float edgeOn = 1.0 - 0.75 * smoothstep(0.2, 0.65, abs(dot(normalize(vNormal), normalize(vViewPosition))));
+        diffuseColor.a = scalp * edgeOn * ${(0.9 - layer * 0.16).toFixed(3)};`);
+    };
+    material.customProgramCacheKey = () => `fuzz${layer}`;
+    const shell = new THREE.SkinnedMesh(head.geometry, material);
+    shell.bind(head.skeleton, head.bindMatrix);
+    shell.frustumCulled = false;
+    shell.receiveShadow = true;
+    head.add(shell);
+    return shell;
+  });
+}
+
+// ---------------------------------------------------------------- depth of field
+
+const FocusShader = {
+  uniforms: {
+    tDiffuse: { value: null }, tDepth: { value: null }, near: { value: 0.05 }, far: { value: 30 },
+    focus: { value: 1.3 }, range: { value: 0.55 }, texel: { value: new THREE.Vector2() }, radius: { value: 7 },
+  },
+  vertexShader: 'varying vec2 v; void main(){ v = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse, tDepth; uniform float near, far, focus, range, radius; uniform vec2 texel; varying vec2 v;
+    float dist(vec2 p){ float d = texture2D(tDepth, p).x; return near * far / (far - d * (far - near)); }
+    // blur in pixels: sharp within 'range' dioptres of 'focus', the way the eye loses the background
+    float coc(float z){ float d = 1.0 / z - focus; return clamp((abs(d) - range) * (d > 0.0 ? 0.1 : 1.8), 0.0, 1.0) * radius; }
+    void main(){
+      float z = dist(v), mine = coc(z);
+      vec3 sum = texture2D(tDiffuse, v).rgb; float weight = 1.0;
+      if (mine < 0.6) { gl_FragColor = vec4(sum, 1.0); return; }   // in focus: nothing to gather
+      for (int i = 1; i <= 16; i++) {
+        float r = sqrt(float(i) / 16.0) * radius, a = float(i) * 2.39996;
+        vec2 p = v + vec2(cos(a), sin(a)) * r * texel;
+        float zp = dist(p), c = coc(zp);
+        if (zp > z) c = min(c, mine);   // a blurred background never bleeds over a sharp edge
+        float w = smoothstep(r - 1.2, r + 0.4, c);
+        sum += texture2D(tDiffuse, p).rgb * w; weight += w;
+      }
+      gl_FragColor = vec4(sum / weight, 1.0);
+    }`,
+};
+
+/** Draws the scene multisampled, then applies depth of field while resolving into the chain. */
+class SceneFocusPass extends Pass {
+  constructor(scene, camera) {
+    super();
+    this.needsSwap = true;
+    this.scene = scene;
+    this.camera = camera;
+    this.buffer = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthTexture: new THREE.DepthTexture(1, 1) });
+    this.material = new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.clone(FocusShader.uniforms),
+      vertexShader: FocusShader.vertexShader, fragmentShader: FocusShader.fragmentShader,
+    });
+    this.uniforms = this.material.uniforms;
+    this.quad = new FullScreenQuad(this.material);
+  }
+  setSize(w, h) { this.buffer.setSize(w, h); }
+  render(renderer, writeBuffer) {
+    renderer.setRenderTarget(this.buffer);
+    renderer.render(this.scene, this.camera);
+    this.uniforms.tDiffuse.value = this.buffer.texture;
+    this.uniforms.tDepth.value = this.buffer.depthTexture;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.quad.render(renderer);
+  }
+  dispose() {
+    this.buffer.dispose();
+    this.material.dispose();
+    this.quad.dispose();
+  }
+}
+
+const FinishShader = {
+  uniforms: { tDiffuse: { value: null }, time: { value: 0 } },
+  vertexShader: FocusShader.vertexShader,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float time; varying vec2 v;
+    void main(){
+      vec3 c = texture2D(tDiffuse, v).rgb;
+      float n = fract(sin(dot(gl_FragCoord.xy + time * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c = mix(c, c * c * (3.0 - 2.0 * c), 0.12);            // a gentle film toe and shoulder
+      c += n * (1.2 / 255.0 + 0.026 * l * (1.0 - l));      // fine grain, strongest in mid tones
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+};
+
+// ---------------------------------------------------------------- clock faces
+
+const SEGMENTS = ['abcdef', 'bc', 'abged', 'abgcd', 'fgbc', 'afgcd', 'afgedc', 'abc', 'abcdefg', 'abcdfg'];
+function digit(g, n, x, y, w, h, t) {
+  const bar = {
+    a: [x + t / 2, y, w - t, t], d: [x + t / 2, y + h - t, w - t, t], g: [x + t / 2, y + h / 2 - t / 2, w - t, t],
+    f: [x, y + t / 2, t, h / 2 - t], b: [x + w - t, y + t / 2, t, h / 2 - t],
+    e: [x, y + h / 2 + t / 2, t, h / 2 - t], c: [x + w - t, y + h / 2 + t / 2, t, h / 2 - t],
+  };
+  for (const [k, r] of Object.entries(bar)) {
+    g.fillStyle = SEGMENTS[n].includes(k) ? '#14180f' : 'rgba(20,24,15,0.07)';
+    g.fillRect(...r);
+  }
+}
+
+export function clockText(ms) {
+  const left = Math.max(0, ms);
+  if (left < 20000) {
+    const tenths = Math.ceil(left / 100);
+    return `0:${String(Math.floor(tenths / 10)).padStart(2, '0')}.${tenths % 10}`;
+  }
+  const s = Math.ceil(left / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function drawLcd(g, w, h, text, label, running, flag) {
+  const back = g.createLinearGradient(0, 0, 0, h);
+  back.addColorStop(0, '#8f9b82');
+  back.addColorStop(1, '#a9b496');
+  g.fillStyle = back;
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = '#2a3022';
+  g.font = '600 30px system-ui, sans-serif';
+  g.textBaseline = 'top';
+  g.fillText(label, 22, 14);
+  if (running) {
+    g.beginPath();
+    g.moveTo(w - 52, 16);
+    g.lineTo(w - 26, 30);
+    g.lineTo(w - 52, 44);
+    g.fill();
+  }
+  if (flag) g.fillRect(w - 110, 16, 34, 24);
+  const widths = [...text].map((c) => (c === ':' || c === '.' ? 30 : 86));
+  const sum = widths.reduce((a, b) => a + b);
+  const scale = Math.min(1, (w - 40) / sum);
+  let x = (w - sum * scale) / 2;
+  [...text].forEach((c, i) => {
+    const dw = widths[i] * scale;
+    g.fillStyle = '#14180f';
+    if (c === ':') { g.fillRect(x + 8, 110, 13, 13); g.fillRect(x + 8, 170, 13, 13); }
+    else if (c === '.') g.fillRect(x + 6, 200, 13, 13);
+    else digit(g, Number(c), x + 7 * scale, 66, dw - 16 * scale, 154, 19 * scale);
+    x += dw;
+  });
+}
+
+// ---------------------------------------------------------------- springs
+
+/** Second-order follower: continuous velocity, quick start, soft landing, a hair of settle. */
+function spring(value = 0, w = 10, z = 0.9) {
+  return {
+    x: value, v: 0, to: value, w,
+    step(dt) {
+      const n = Math.ceil(dt / (1 / 240));
+      const h = dt / n;
+      for (let i = 0; i < n; i++) {
+        this.v += (this.w * this.w * (this.to - this.x) - 2 * z * this.w * this.v) * h;
+        this.x += this.v * h;
+      }
+      return this.x;
+    },
+    set(x) { this.x = this.to = x; this.v = 0; },
+  };
+}
+
+// ---------------------------------------------------------------- view
+
+export default async function createView(canvas, { tier, reducedMotion = false, onProgress = () => {}, place: placeId, people: peopleIds } = {}) {
+  const chosen = {
+    near: entryOf(PEOPLE, peopleIds?.near, DEFAULT_PEOPLE.near),
+    far: entryOf(PEOPLE, peopleIds?.far, DEFAULT_PEOPLE.far),
+  };
+  const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 700;
+  let level = tier || (phone ? 'low' : 'high');
+  let dprStep = 0;
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  renderer.toneMapping = THREE.AgXToneMapping;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
+  renderer.info.autoReset = false;
+
+  const small = level === 'low';
+  const assets = await loadAssets(onProgress, small, entryOf(PLACES, placeId, DEFAULT_PLACE), chosen);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 30);
+  const anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+  // ---- the place: its photograph, projected onto a floor and dome around the seated eye, and the
+  // light baked from it. Everything else here is uniforms, so changing place compiles nothing
+  const backdrop = new THREE.Group();
+  scene.add(backdrop);
+  let place = null, room = null, envTarget = null, lightMap = null;
+  const people = [];
+  const grade = { tint: { value: new THREE.Vector3() }, contrast: { value: 1 }, saturation: { value: 1 } };
+  /** One mesh, one material: a new place changes its picture, shape and numbers, never a program. */
+  function showSky(entry, photo) {
+    photo.anisotropy = anisotropy;
+    const next = new GroundedSkybox(photo, entry.height, entry.radius, 64);
+    if (!room) {
+      room = next;
+      room.material.onBeforeCompile = (s) => {
+        Object.assign(s.uniforms, grade);
+        // the jpg holds sqrt(radiance / 4); contrast back, bright parts still bright, then the place's tint
+        s.fragmentShader = `uniform vec3 tint; uniform float contrast, saturation;\n${s.fragmentShader}`.replace('#include <map_fragment>', `
+          vec3 t = texture2D(map, vMapUv).rgb;
+          vec3 c = t * t * 4.0;
+          float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = 0.18 * pow(c / 0.18, vec3(contrast)) / (1.0 + 0.1 * c);
+          diffuseColor.rgb = mix(vec3(l), c, saturation) * tint;`);
+      };
+      backdrop.add(room);
+    } else {
+      room.geometry.dispose();
+      room.geometry = next.geometry;
+      room.material.map.dispose();
+      room.material.map = photo;
+      next.material.dispose();
+    }
+    room.position.set(0, entry.height - 0.005, entry.z);
+    room.rotation.y = entry.yaw;
+    grade.tint.value.fromArray(entry.grade.tint);
+    grade.contrast.value = entry.grade.contrast;
+    grade.saturation.value = entry.grade.saturation;
+  }
+  function bakeRoomLight() {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const stale = envTarget;
+    lightMap.mapping = THREE.EquirectangularReflectionMapping;
+    envTarget = pmrem.fromEquirectangular(lightMap);
+    scene.environment = envTarget.texture;
+    for (const p of people) for (const m of skinOf(p)) m.envMap = scene.environment;
+    stale?.dispose();
+    pmrem.dispose();
+    lightMap.dispose(); // the copy on the card; the pixels stay for a lost context
+  }
+  // head and eyes keep their own handle on the room light, so it can be weaker on skin
+  const skinOf = (p) => [p.parts.head.material, p.parts.eyes.material];
+  // the baked light lives only on the graphics card, so a lost context takes it along
+  const restored = () => {
+    bakeRoomLight();
+    renderer.shadowMap.needsUpdate = true;
+  };
+  canvas.addEventListener('webglcontextrestored', restored);
+
+  // ---- light: the set never changes, only its numbers, or every material would be rebuilt
+  const key = new THREE.SpotLight(0xffffff, 1);
+  key.target.position.set(0.02, TABLE, -0.05);
+  key.castShadow = true;
+  key.shadow.bias = -0.00012;
+  const rim = new THREE.SpotLight(0xffffff, 1, 0, rad(34), 0.8, 2);
+  rim.position.set(1.2, 1.95, -1.5);
+  rim.target.position.set(0, 1.1, -0.45);
+  const soft = new THREE.SpotLight(0xffffff, 1, 0, rad(34), 1, 2); // window or sky light on faces
+  soft.position.set(0.9, 1.75, 1.35);
+  soft.target.position.set(0, 1.1, -0.5);
+  const faceLight = new THREE.SpotLight(0xffffff, 1, 0, rad(12), 0.85, 2); // shapes whoever sits opposite
+  scene.add(key, key.target, rim, rim.target, soft, soft.target, faceLight, faceLight.target);
+
+  // ---- furniture
+  const parts = {}, lacquer = new Set(); // lacquer: the two varnished tops
+  const bare = { value: 0 }; // 1 where no books lie: the shade baked under them comes off the table
+  let tableTop = null;
+  assets.set.scene.updateMatrixWorld(true);
+  for (const o of [...assets.set.scene.children]) parts[o.name] = o;
+  const still = new THREE.Group();
+  scene.add(still);
+  assets.set.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
+    for (const k of ['map', 'normalMap', 'roughnessMap']) if (o.material[k]) o.material[k].anisotropy = anisotropy;
+    const n = o.material.name;
+    if (n.startsWith('piece_')) {
+      dress(o, (m) => physical(m, { clearcoat: 0.5, clearcoatRoughness: 0.16 }));
+    } else if (n === 'board') {
+      dress(o, (m) => physical(m, { clearcoat: 0.18, clearcoatRoughness: 0.24, specularIntensity: 0.4 }));
+      o.traverse((c) => { c.renderOrder = -2; });
+      o.traverse((c) => c.isMesh && lacquer.add(c.material));
+    } else if (n === 'table') {
+      // low specular: at a grazing angle a glossy top turns into a grey mirror of the windows
+      dress(o, (m) => {
+        const wood = physical(m, { clearcoat: 0.25, clearcoatRoughness: 0.28, specularIntensity: 0.3 });
+        wood.color.setRGB(0.9, 0.84, 0.78); // deeper and warmer, as varnished walnut is
+        wood.roughness = 1.25; // or the lamp behind him makes the clock look as if it glows
+        wood.onBeforeCompile = (shader) => {
+          shader.uniforms.bare = bare;
+          shader.vertexShader = `varying vec3 vOnTable;\n${shader.vertexShader}`
+            .replace('#include <project_vertex>', '#include <project_vertex>\n vOnTable = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+          shader.fragmentShader = `uniform float bare; varying vec3 vOnTable;\n${shader.fragmentShader}`
+            .replace('#include <map_fragment>', `#include <map_fragment>
+              // tools/prep.py baked this into the sRGB texture: undone in linear light
+              vec2 off = max(abs(vOnTable.xz - vec2(-0.473, -0.265)) - vec2(0.072, 0.1), 0.0);
+              if (vOnTable.y > ${(TABLE - 0.002).toFixed(3)}) diffuseColor.rgb /= mix(1.0, pow(1.0 - 0.5 * exp(-length(off) / 0.015), 2.2), bare);`);
+        };
+        return wood;
+      });
+      tableTop = o.material;
+      o.traverse((c) => { c.renderOrder = -2; });
+      o.traverse((c) => c.isMesh && lacquer.add(c.material));
+    } else if (/brass|metal/i.test(n)) {
+      // worn brass, not chrome: a mirror-bright button clips to a white blob under the lamp
+      o.material.roughness = 0.55;
+      o.material.color.multiplyScalar(0.55);
+    } else if (n.startsWith('clockwood')) {
+      dress(o, (m) => physical(m, { clearcoat: 0.35, clearcoatRoughness: 0.28, specularIntensity: 0.6 }));
+    }
+  });
+  for (const name of Object.keys(parts)) {
+    if (/^(board|table|book\d|sheet|pencil)$/.test(name)) still.add(parts[name]);
+  }
+  for (const side of [1, -1]) {
+    const c = parts.chair.clone();
+    c.position.set(0, 0, side * ((side > 0 ? SEAT.nearZ : SEAT.farZ) + 0.055));
+    c.rotation.y = side > 0 ? Math.PI : 0;
+    still.add(c);
+  }
+
+  // ---- reflections: lacquer shows what stands on it. A mirrored twin is drawn straight after the
+  // wood and before everything else, faint, and gone a few centimetres below the surface
+  const mirrored = new THREE.Group(), shine = { value: 1 }; // shine: 0 once the head is over the board
+  scene.add(mirrored);
+  function mirrorOf(mesh, strength, depth = 0.075) {
+    const surface = { value: TABLE };
+    const material = new THREE.MeshBasicMaterial({
+      map: mesh.material.map, color: mesh.material.color.clone().multiplyScalar(0.8),
+      blending: THREE.CustomBlending, depthTest: false, depthWrite: false,
+    });
+    material.userData.surface = surface;
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.surface = surface;
+      shader.uniforms.shine = shine;
+      shader.vertexShader = `varying vec3 vW;\n${shader.vertexShader}`
+        .replace('#include <project_vertex>', '#include <project_vertex>\n vW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      shader.fragmentShader = `uniform float surface, shine; varying vec3 vW;\n${shader.fragmentShader}`
+        .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+          // only inside the top that does the reflecting: where the eye's ray crosses it
+          vec2 hit = abs(mix(cameraPosition, vW, (surface - cameraPosition.y) / (vW.y - cameraPosition.y)).xz);
+          bool onBoard = max(hit.x, hit.y) < ${HALF};
+          if (surface > ${(TABLE + 0.001).toFixed(3)} ? !onBoard : onBoard || hit.x > 0.55 || hit.y > 0.4) discard;
+          gl_FragColor.a = ${strength.toFixed(3)} * shine * (1.0 - smoothstep(0.0, ${depth.toFixed(3)}, surface - vW.y));`);
+    };
+    material.customProgramCacheKey = () => `mirror${strength}/${depth}`;
+    const twin = new THREE.Mesh(mesh.geometry, material);
+    twin.renderOrder = -1;
+    mirrored.add(twin);
+    return twin;
+  }
+  /** Keeps a twin under its original: reflected in the plane y = height. */
+  function reflect(twin, mesh, height) {
+    const q = mesh.quaternion;
+    twin.material.userData.surface.value = height;
+    twin.position.set(mesh.position.x, 2 * height - mesh.position.y, mesh.position.z);
+    twin.quaternion.set(-q.x, q.y, -q.z, q.w);
+    twin.scale.set(mesh.scale.x, -mesh.scale.y, mesh.scale.z);
+    twin.visible = mesh.visible;
+  }
+
+  const clockGroup = new THREE.Group();
+  const rocker = parts.rocker;
+  for (const name of ['clock', 'bezel', 'lcd0', 'lcd1', 'rocker', 'post']) {
+    const o = parts[name];
+    o.position.x += 0.39;
+    o.position.y += TABLE;
+    clockGroup.add(o);
+  }
+  // its own contact shadow, carried along with it
+  const clockShade = new THREE.Mesh(new THREE.PlaneGeometry(0.144, 0.241).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({
+    map: canvasTexture([128, 256], (g) => { // the rectangle is drawn off the canvas, only its blur lands on it
+      g.shadowColor = 'rgba(0,0,0,0.6)';
+      g.shadowBlur = 24;
+      g.shadowOffsetX = 200;
+      g.fillRect(24 - 200, 24, 80, 208);
+    }),
+    transparent: true, depthWrite: false,
+  }));
+  clockShade.position.set(0.39, TABLE + 0.0003, 0);
+  clockGroup.add(clockShade);
+  scene.add(clockGroup);
+  const clockShine = new THREE.Group(); // moves with the clock, which a tall window brings nearer
+  mirrored.add(clockShine);
+  const clockTwin = mirrorOf(parts.clock, 0.2, 0.038); // only its foot: the whole box reads as a ghost
+  reflect(clockTwin, parts.clock, TABLE);
+  clockShine.add(clockTwin);
+  const faces = [parts.lcd0, parts.lcd1].map((mesh) => {
+    const tex = canvasTexture([448, 256], () => {});
+    tex.flipY = false; // glTF texture coordinates
+    mesh.material = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.22, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.16 });
+    mesh.castShadow = false;
+    return { g: tex.image.getContext('2d'), tex, key: -1, running: null, colour: '' };
+  });
+
+  // ---- floor: soft contact under the furniture, and the key light's shadow on the photo floor
+  const catcher = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 3.6), new THREE.ShadowMaterial({ opacity: 0.34, depthWrite: false }));
+  catcher.rotation.x = -Math.PI / 2;
+  catcher.position.y = 0.002;
+  catcher.receiveShadow = true;
+  const fade = { value: new THREE.Vector2(100, 101) }; // metres from the table where long shadows die away
+  catcher.material.onBeforeCompile = (shader) => {
+    shader.uniforms.fade = fade;
+    shader.vertexShader = `varying vec2 vOnFloor;\n${shader.vertexShader}`
+      .replace('#include <fog_vertex>', '#include <fog_vertex>\n vOnFloor = (modelMatrix * vec4(transformed, 1.0)).xz;');
+    shader.fragmentShader = `uniform vec2 fade; varying vec2 vOnFloor;\n${shader.fragmentShader}`
+      .replace('#include <fog_fragment>', '#include <fog_fragment>\n gl_FragColor.a *= 1.0 - smoothstep(fade.x, fade.y, length(vOnFloor));');
+  };
+  const blob = radial([[0, 'rgba(0,0,0,0.62)'], [0.55, 'rgba(0,0,0,0.34)'], [1, 'rgba(0,0,0,0)']]);
+  const floorShade = [[0, 0, 1.7, 1.35], [0, SEAT.nearZ + 0.08, 0.85, 0.85], [0, -SEAT.farZ - 0.08, 0.85, 0.85]].map(([x, z, w, d]) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({ map: blob, transparent: true, depthWrite: false }));
+    m.rotation.x = -Math.PI / 2;
+    m.position.set(x, 0.004, z);
+    return m;
+  });
+  scene.add(catcher, ...floorShade);
+
+  /** Puts a loaded place around the table. The old photograph and light are released. */
+  function applyPlace({ entry, photo, light }) {
+    place = entry;
+    showSky(entry, photo);
+    renderer.toneMappingExposure = entry.exposure;
+    lightMap = light;
+    scene.environmentRotation.y = entry.yaw;
+    scene.environmentIntensity = entry.env;
+    bakeRoomLight();
+    for (const p of people) for (const m of skinOf(p)) {
+      m.envMapRotation.copy(scene.environmentRotation);
+      m.envMapIntensity = (0.3 * entry.env) / 0.62;
+    }
+    const k = entry.key, az = rad(k.azimuth), el = rad(k.elevation);
+    key.position.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).multiplyScalar(k.distance).add(key.target.position);
+    key.color.set(k.color);
+    Object.assign(key, { intensity: k.intensity, angle: rad(k.angle), penumbra: k.penumbra, decay: k.decay });
+    const sun = !k.decay;
+    key.shadow.radius = k.softness;
+    key.shadow.normalBias = sun ? 0.004 : 0.0025;
+    key.shadow.camera.near = Math.max(0.8, k.distance - 2.5);
+    key.shadow.camera.far = Math.max(4.5, k.distance + 2.5);
+    key.shadow.camera.updateProjectionMatrix();
+    for (const [light_, v] of [[rim, entry.rim], [soft, entry.soft], [faceLight, entry.face]]) {
+      light_.color.set(v.color);
+      light_.intensity = v.intensity;
+    }
+    // the clock's glass leans toward the board: outdoors its own shine would swallow the digits
+    for (const m of [parts.lcd0, parts.lcd1]) m.material.roughness = 0.22 + (1 - entry.gloss) * 0.8;
+    catcher.material.opacity = entry.floorShadow;
+    catcher.scale.setScalar(sun ? 4.4 / 3.6 : 1);
+    fade.value.set(sun ? 1.7 : 100, sun ? 2.2 : 101);
+    for (const name of Object.keys(parts)) {
+      const prop = /^book\d$/.test(name) ? 'books' : name;
+      if (prop === 'books' || prop === 'sheet' || prop === 'pencil') parts[name].visible = entry.props.includes(prop);
+    }
+    bare.value = entry.props.includes('books') ? 0 : 1;
+    renderer.shadowMap.needsUpdate = true;
+  }
+  applyPlace(assets.first);
+
+  // a new place: fetched while the old one is on screen, swapped at the bottom of a short dip
+  let wanted = 0, swap = null;
+  const forget = (loaded) => { loaded.photo.dispose(); loaded.light.dispose(); };
+  /** Gives up a place that is fetched but not yet shown; the dip goes on and comes back up. */
+  function giveUp() {
+    if (!swap?.loaded) return;
+    forget(swap.loaded);
+    swap.loaded = null;
+    swap.done();
+  }
+  async function setPlace(id, onProgress) {
+    const call = ++wanted;
+    giveUp();
+    const entry = entryOf(PLACES, id, place.id);
+    if (entry === place) return place.id;
+    let loaded;
+    try {
+      loaded = await loadPlace(entry, small, onProgress);
+    } catch (error) {
+      console.warn(error);
+      return place.id;
+    }
+    if (call !== wanted) {
+      forget(loaded);
+      return place.id;
+    }
+    await new Promise((done) => {
+      if (reducedMotion) { applyPlace(loaded); done(); } // a cut
+      else swap = { t: swap ? Math.max(0, 1 - Math.abs(1 - swap.t)) : 0, loaded, done };
+    });
+    return place.id;
+  }
+  /** 125 ms down, the swap on a black frame, 125 ms up. */
+  function dip(dt) {
+    if (!swap) return;
+    if (swap.t === 1 && swap.loaded) {
+      applyPlace(swap.loaded);
+      swap.loaded = null;
+      swap.done();
+    }
+    // the black frame is shown once before the swap, and a long frame never jumps the way back
+    swap.t = swap.loaded ? Math.min(1, swap.t + dt / 0.125) : swap.t + Math.min(dt, 1 / 30) / 0.125;
+    renderer.toneMappingExposure = place.exposure * Math.min(1, Math.abs(1 - swap.t));
+    if (swap.t >= 2) swap = null;
+  }
+
+  // ---- people
+  const under = new Map(), gripAt = V();
+  const holes = new Map(), glints = new Map(), shells = [];
+  // the scans paint the upper lids nearly black, so a lowered or closing lid read as a hole. Lift the
+  // skin that the lid bones carry; `grade` greys and tints a head whose scan is pink and flat
+  const skinShader = (mesh, { lift, grey, tint }) => {
+    const ids = ['REyeBlinkTop', 'LEyeBlinkTop'].map((n) => mesh.skeleton.bones.findIndex((b) => b.name.endsWith(n)));
+    const tone = tint ? `diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722))), diffuseColor.rgb, ${grey}) * vec3(${tint.join(', ')});` : '';
+    mesh.material.onBeforeCompile = (shader) => {
+      shader.vertexShader = `varying float vLid;\n${shader.vertexShader}`.replace('#include <skinning_vertex>', `#include <skinning_vertex>
+        vLid = dot(skinWeight, vec4(equal(skinIndex, vec4(${ids[0]}.0))) + vec4(equal(skinIndex, vec4(${ids[1]}.0))));`);
+      shader.fragmentShader = `varying float vLid;\n${shader.fragmentShader}`.replace('#include <color_fragment>',
+        `#include <color_fragment>\n diffuseColor.rgb *= 1.0 + ${lift.toFixed(2)} * smoothstep(0.1, 0.55, vLid);\n ${tone}`);
+    };
+    mesh.material.customProgramCacheKey = () => `skin${lift}${tone}`;
+  };
+  // eyes: a little light of their own, or they are two holes once he looks down, and the small
+  // reflection that makes them look wet. `glint` is the eyeball normal (view space) that carries it
+  const wetEyes = (p) => {
+    const m = p.parts.eyes.material;
+    const glint = { value: V(0, 0, 1) };
+    glints.set(p, glint.value);
+    m.emissive.setRGB(1, 1, 1);
+    m.emissiveMap = m.map;
+    m.emissiveIntensity = 0.07;
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.glint = glint;
+      shader.fragmentShader = `uniform vec3 glint;\n${shader.fragmentShader}`.replace('#include <opaque_fragment>',
+        '#include <opaque_fragment>\n gl_FragColor.rgb += vec3(0.6, 0.57, 0.52) * smoothstep(0.9975, 0.9995, dot(normalize(vNormal), glint));');
+    };
+  };
+  /** Where a slap lands: the outermost point of the cheek on the clock side, kept on the head bone. */
+  function cheekOf(p) {
+    const mesh = p.parts.head;
+    const eyes = worldPos(p.eyes[0], V()).add(worldPos(p.eyes[1], V())).multiplyScalar(0.5);
+    const at = V(), best = V();
+    let reach = -Infinity;
+    mesh.updateWorldMatrix(true, false);
+    for (let v = 0; v < mesh.geometry.attributes.position.count; v++) {
+      mesh.getVertexPosition(v, at).applyMatrix4(mesh.matrixWorld);
+      const below = eyes.y - at.y, back = (eyes.x - at.x) * p.fwd.x + (eyes.z - at.z) * p.fwd.z;
+      if (below < 0.03 || below > 0.055 || back < -0.015 || back > 0.02 || at.x < reach) continue;
+      reach = at.x;
+      best.copy(at);
+    }
+    const turn = p.head.getWorldQuaternion(new THREE.Quaternion()).invert();
+    return { at: p.head.worldToLocal(best), out: V(1, 0, 0).addScaledVector(p.fwd, 0.45).normalize().applyQuaternion(turn) };
+  }
+  const facing = new THREE.Quaternion();
+  function seatPerson(seat, entry, gltf) {
+    const p = new Person(gltf, { ...SEATS[seat], reducedMotion });
+    p.entry = entry;
+    holes.set(p, dressPeople(p));
+    under.set(p, depthFirst(p.parts.arms));
+    scene.add(p.root);
+    for (const m of skinOf(p)) {
+      m.envMap = scene.environment;
+      m.envMapRotation.copy(scene.environmentRotation);
+      m.envMapIntensity = (0.3 * place.env) / 0.62;
+    }
+    const skin = p.parts.head.material;
+    if (entry.skin.roughness) skin.roughness = entry.skin.roughness;
+    if (entry.skin.specular) skin.specularIntensity = entry.skin.specular;
+    skinShader(p.parts.head, entry.skin);
+    if (entry.hair === 'fuzz') {
+      p.parts.eyes.geometry.computeBoundingBox();
+      shells.push(...fuzz(p.parts.head, p.parts.eyes.geometry.boundingBox.getCenter(V())));
+    }
+    wetEyes(p);
+    p.cheek = cheekOf(p);
+    // solve every grip once, at rest, before the first move
+    for (const name of Object.keys(parts)) {
+      if (!/^[wb][PNBRQK]$/.test(name)) continue;
+      p.mover.rig.pinch(parts[name].userData.gripR);
+      p.mover.rig.pinch(parts[name].userData.gripR + 0.009);
+    }
+    people.push(p);
+    return p;
+  }
+  const near = seatPerson('near', chosen.near, assets.near);
+  const far = seatPerson('far', chosen.far, assets.far);
+  solveShake(near.rigs.R, far.rigs.R); // behind the loading screen, not when the first game ends
+
+  // ---- pieces
+  const piecesGroup = new THREE.Group();
+  scene.add(piecesGroup);
+  let men = [];
+  const map = new Map(); // square -> man
+  let nearColor = 'w';
+  let twoPlayers = false;
+  const humans = new Set(); // colours moved by someone at this device
+  let lastSelected = null;
+  const decals = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ map: radial([[0, 'rgba(0,0,0,0.9)'], [0.55, 'rgba(0,0,0,0.8)'], [0.72, 'rgba(0,0,0,0.36)'], [1, 'rgba(0,0,0,0)']]), transparent: true, depthWrite: false }),
+    64,
+  );
+  decals.frustumCulled = false;
+  decals.renderOrder = 1;
+  scene.add(decals);
+
+  const squareAt = (sq, out = V()) => {
+    const s = nearColor === 'w' ? 1 : -1;
+    return out.set(s * (sq.charCodeAt(0) - 97 - 3.5) * SQ, TOP, s * (3.5 - (Number(sq[1]) - 1)) * SQ);
+  };
+  const sideOf = (color) => (color === nearColor ? 1 : -1);
+  const personOf = (color) => (color === nearColor ? near : far);
+
+  function makeMan(type, color) {
+    const template = parts[color + type.toUpperCase()];
+    const mesh = template.clone();
+    const { h, gripY, gripR, baseR } = template.userData;
+    // turned pieces get a random yaw and tone; knights face the other army, a little unevenly
+    const knight = type === 'n';
+    const yaw = (sideOf(color) > 0 ? 0 : Math.PI) + (knight ? (Math.random() - 0.5) * 0.14 : Math.random() * Math.PI * 2);
+    mesh.material = mesh.material.clone();
+    mesh.material.color.setRGB(1, 0.985 + Math.random() * 0.03, 0.97 + Math.random() * 0.06).multiplyScalar(0.93 + Math.random() * 0.11);
+    mesh.material.clearcoatRoughness = 0.12 + Math.random() * 0.1;
+    piecesGroup.add(mesh);
+    const man = {
+      type, color, mesh, twin: mirrorOf(mesh, 0.24), h, gripY, gripR, baseR, yaw, pos: V(), home: V(), tilt: V(),
+      held: null, hidden: false, square: null, slot: null, owner: null, spare: false,
+      jx: (Math.random() - 0.5) * 0.0022, jz: (Math.random() - 0.5) * 0.0022,
+    };
+    men.push(man);
+    return man;
+  }
+  const removeMan = (man) => {
+    piecesGroup.remove(man.mesh);
+    man.mesh.material.dispose();
+    mirrored.remove(man.twin);
+    man.twin.material.dispose();
+    men.splice(men.indexOf(man), 1);
+  };
+  /** A man stands a little off the middle of its square, as hands leave it. */
+  const onSquare = (man, sq, out = man.home) => {
+    squareAt(sq, out);
+    out.x += man.jx;
+    out.z += man.jz;
+    return out;
+  };
+
+  // ---- the table beside the board: taken men, spare queens, pawns put by after promotion
+  const hash = (n) => (Math.sin(n * 91.7) * 43758.5453) % 1;
+  const taken = { w: 0, b: 0 }; // captures made so far: a man's slot is its place in that list
+  /** Slot i of the rows kept by `taker`, on the side away from the clock, from their end outward. */
+  function rowSpot(taker, i, out = V()) {
+    const s = sideOf(taker);
+    const row = Math.floor(i / 5);
+    return out.set(
+      -(0.305 + row * 0.042) + hash(i + 1 + s * 40) * 0.0012,
+      TABLE,
+      s * (0.215 - (i % 5) * 0.044) + hash(i + 7 + s * 80) * 0.0012,
+    );
+  }
+  function toRow(man, taker) {
+    man.slot = { by: taker, i: taken[taker]++ };
+    man.square = null;
+    return rowSpot(taker, man.slot.i, man.home);
+  }
+  const spareSpot = (color, out = V()) => out.set(0.44, TABLE, sideOf(color) * 0.33);
+  // a promoted pawn joins its own colour's taken men, filling that block from the other end:
+  // an army never has more than fifteen men off the board, so the two never meet
+  function asideSpot(color) {
+    const n = men.filter((m) => m.aside && m.color === color).length;
+    return rowSpot(other(color), 15 - n);
+  }
+
+  function reset({ board, human = 'w', captured }) {
+    const rematch = men.length > 0 && board.length === 32 && !captured?.w?.length && !captured?.b?.length
+      && (human || 'w') === nearColor && board.every((p) => p.square[1] === '1' || p.square[1] === '2' || p.square[1] === '7' || p.square[1] === '8');
+    const greeting = people.map((p) => p.hands.R).filter((h) => h.queue[0]?.shake);
+    settle();
+    nearColor = human || 'w';
+    twoPlayers = !human;
+    const old = rematch ? men.filter((m) => !m.extra) : [];
+    for (const m of [...men]) if (!old.includes(m)) removeMan(m);
+    map.clear();
+    const take = (type, color, spare) => {
+      const i = old.findIndex((m) => m.color === color && m.type === type && m.spare === spare);
+      return i < 0 ? makeMan(type, color) : old.splice(i, 1)[0];
+    };
+    const settleMan = (man) => {
+      man.slot = man.owner = man.held = null;
+      man.hidden = man.aside = false;
+      man.tilt.set(0, 0, 0);
+      // a man already on its square must not hop: nobody is touching it
+      if (rematch && man.pos.distanceToSquared(man.home) > 1e-7) glide(man, 420 + Math.random() * 380, 0.09);
+      else man.pos.copy(man.home);
+    };
+    const table = arrange(board, captured);
+    for (const { square: sq, type, color } of board) {
+      const man = take(type, color, false);
+      man.square = sq;
+      onSquare(man, sq);
+      map.set(sq, man);
+      settleMan(man);
+    }
+    for (const taker of ['w', 'b']) {
+      taken[taker] = table.rows[taker].length;
+      table.rows[taker].forEach((type, i) => {
+        if (!type) return;
+        const man = take(type, other(taker), false);
+        man.square = null;
+        rowSpot(taker, i, man.home);
+        settleMan(man);
+        man.slot = { by: taker, i };
+      });
+    }
+    for (const color of ['w', 'b']) {
+      if (table.spare[color]) {
+        const man = take('q', color, true);
+        man.spare = true;
+        man.square = null;
+        spareSpot(color, man.home);
+        settleMan(man);
+      }
+      for (let i = 0; i < table.aside[color]; i++) {
+        const man = take('p', color, false);
+        man.square = null;
+        man.home.copy(asideSpot(color));
+        settleMan(man);
+        man.aside = true;
+      }
+    }
+    for (const m of old) removeMan(m);
+    for (const p of people) {
+      p.mood.lean = p.mood.head = 0;
+      p.lookAt.set(0, TOP, 0);
+      for (const h of [p.mover, p.other]) {
+        h.queue.length = 0;
+        h.follow = null;
+        if (rematch && greeting.includes(h)) { // a handshake cut short: straight home, still solid
+          h.push({ dur: 350, solid: true, shake: true, hand: (u, hand, from) => hand.toward(u, from, { ...hand.home(), arc: 0.06 }) });
+        }
+        if (!rematch) {
+          h.wrist.copy(h.restWrist);
+          h.quat.copy(h.restQuat);
+        }
+      }
+    }
+    for (const p of people) {
+      p.lunge = p.brace = 0;
+      p.hurt = p.greet = null;
+    }
+    kings.length = 0;
+    held = lastSelected = null;
+    pressPending = null;
+    humans.clear();
+    idle.reset();
+    viewSide = sideOf(nearColor);
+    seatT = 1;
+    cam.reset();
+    syncMarks();
+  }
+
+  function sync(board, captured) {
+    const want = new Map(board.map((p) => [p.square, p]));
+    const same = want.size === map.size && [...want].every(([sq, p]) => map.get(sq)?.type === p.type && map.get(sq)?.color === p.color);
+    settle();
+    if (!same) return reset({ board, captured, human: twoPlayers ? null : nearColor });
+    for (const man of men) {
+      man.pos.copy(man.home);
+      man.tilt.set(0, 0, 0);
+      man.hidden = false;
+    }
+    glides.length = 0;
+  }
+
+  // ---- motion that belongs to no hand
+  let glides = [];
+  function glide(man, ms, arc = 0.03) {
+    glides = glides.filter((g) => g.man !== man);
+    man.held = null;
+    glides.push({ man, from: man.pos.clone(), t: 0, ms, arc });
+  }
+  const ungilde = (man) => { glides = glides.filter((g) => g.man !== man); };
+
+  /** Drop a hand's queued motion (sounds still happen) and bring its men home quickly. */
+  function abortHand(hand, ms = 90, keep = null) {
+    hand.abort();
+    hand.follow = null;
+    opposite(hand.person).brace = 0; // a slap cut short: nobody stays leaning in for it
+    for (const m of men) {
+      if (m.owner !== hand || m === keep) continue;
+      m.owner = null;
+      m.held = null;
+      m.hidden = false;
+      if (m.pos.distanceToSquared(m.home) > 1e-7) glide(m, ms, 0.02);
+    }
+  }
+
+  let timers = [];
+  const after = (ms, fn) => timers.push({ ms, fn });
+  const kings = [];
+
+  /** The direction with the most room for a king to fall into. */
+  function clearSide(king) {
+    let best = V(), room = -1;
+    for (let i = 0; i < 16; i++) {
+      const dir = V(Math.cos((i * Math.PI) / 8), 0, Math.sin((i * Math.PI) / 8));
+      let least = 1;
+      for (const m of men) {
+        if (m === king || m.hidden) continue;
+        const dx = m.pos.x - king.pos.x, dz = m.pos.z - king.pos.z;
+        const along = clamp(dx * dir.x + dz * dir.z, king.baseR, king.h);
+        least = Math.min(least, Math.hypot(dx - dir.x * along, dz - dir.z * along) - m.baseR);
+      }
+      if (least > room) { room = least; best = dir; }
+    }
+    return best;
+  }
+
+  /** Finish everything now. */
+  function settle() {
+    for (const p of people) {
+      abortHand(p.mover, 1);
+      p.other.abort();
+    }
+    held = null;
+    for (const t of timers.splice(0)) t.fn(true);
+    for (const g of glides.splice(0)) g.man.pos.copy(g.man.home);
+  }
+
+  // ---- contacts and events
+  const view = { onContact: () => {} };
+  const buttonAt = (side) => V(clockGroup.position.x + 0.405, TABLE + 0.077, clockGroup.position.z + side * 0.058);
+  function contact(kind, man) {
+    const p = man?.pos || buttonAt(1);
+    const s = nearColor === 'w' ? 1 : -1; // reported as seen from the white seat, for the sound panner
+    view.onContact({ kind, piece: man?.type, position: { x: s * p.x, y: p.y, z: s * p.z } });
+  }
+  let pressPending = null;
+
+  function play(event, { fast = false } = {}) {
+    const speed = reducedMotion ? 0.2 : fast ? 0.6 : 1;
+    return new Promise((resolve) => {
+      if (event.type === 'move') return moveEvent(event, speed, resolve);
+      if (event.type === 'press') return pressEvent(event, speed, resolve);
+      if (event.type === 'over') overEvent(event.result);
+      if (event.type === 'low') view.lowTime(event.side, true);
+      return resolve();
+    });
+  }
+
+  function moveEvent(event, speed, resolve) {
+    const { from, to, captured, victimSquare, promotion, rook } = event.move;
+    const person = personOf(event.side);
+    const hand = person.mover;
+    const man = map.get(from);
+    if (!man) return resolve();
+    const quick = held?.man === man || lastSelected === man;
+    held = null;
+    lastSelected = null;
+    ungilde(man);
+    stopStrike(opposite(person));
+    abortHand(hand, 90, man);
+    if (!quick) man.pos.copy(man.home);
+
+    const victim = captured ? map.get(victimSquare || to) : null;
+    map.delete(from);
+    if (victim) map.delete(victimSquare || to);
+    map.set(to, man);
+    man.square = to;
+    man.owner = hand;
+    const target = onSquare(man, to).clone();
+    const o = { man, to: target, speed, victim, lift: man.type === 'n' || captured ? 0.11 : 0.028 };
+    if (victim) {
+      ungilde(victim);
+      victim.owner = hand;
+      o.victimSlot = toRow(victim, event.side).clone();
+    }
+    if (rook) {
+      const r = map.get(rook.from);
+      map.delete(rook.from);
+      map.set(rook.to, r);
+      r.square = rook.to;
+      r.owner = hand;
+      o.rook = { man: r, to: onSquare(r, rook.to).clone(), lift: 0.11 };
+    }
+    if (promotion) {
+      // a taken piece of that kind first, then the spare queen, then one from beside the table
+      let piece = men.filter((m) => m.slot && m.color === man.color && m.type === promotion && m !== victim)
+        .sort((a, b) => a.slot.i - b.slot.i)[0]
+        || men.find((m) => m.spare && m.color === man.color && m.type === promotion);
+      if (!piece) {
+        piece = makeMan(promotion, man.color);
+        piece.extra = true;
+        piece.pos.set(0.5, TABLE, sideOf(man.color) * 0.36);
+        piece.hidden = true;
+      }
+      const spareAt = piece.hidden ? piece.pos.clone() : piece.home.clone();
+      if (!piece.hidden) piece.pos.copy(spareAt);
+      ungilde(piece);
+      piece.slot = null;
+      piece.spare = false;
+      piece.square = to;
+      piece.owner = hand;
+      map.set(to, piece);
+      onSquare(piece, to);
+      man.square = null;
+      man.home.copy(asideSpot(man.color));
+      man.aside = true;
+      o.promo = { man: piece, spareAt, slot: man.home.clone() };
+      o.to = piece.home.clone();
+    }
+    // the move sounds, and reacts, when the man that stays on the square touches down
+    const voice = o.promo ? o.promo.man : man;
+    o.contact = (kind, m) => {
+      contact(kind, m);
+      if (m === voice) {
+        resolve();
+        idle.moved(m, event);
+      }
+    };
+    if (!quick) return playMove(hand, o);
+    if (!o.promo) return playQuick(hand, o);
+    playOwnPromotion(hand, o);
+  }
+
+  function pressEvent(event, speed, resolve) {
+    const hand = personOf(event.side).mover;
+    const quick = humans.has(event.side);
+    abortHand(hand, 90);
+    held = null;
+    pressPending = event.side;
+    playPress(hand, buttonAt(sideOf(event.side)), () => {
+      pressPending = null;
+      contact('press');
+      idle.pressed(event.side);
+      resolve();
+    }, quick ? 1 : speed, quick);
+  }
+
+  function overEvent(result) {
+    const loser = result.winner ? other(result.winner) : null;
+    let delay = 500;
+    if (result.reason === 'checkmate' && loser) {
+      delay = 2600;
+      after(900, (now) => {
+        const king = men.find((m) => m.type === 'k' && m.color === loser && m.square);
+        if (!king) return;
+        kings.push({ man: king, t: now ? 1 : 0, hit: false, dir: clearSide(king) });
+        personOf(loser).mood.lean = -4;
+        personOf(loser).mood.head = 0.22;
+      });
+    }
+    idle.over();
+    for (const p of people) stopStrike(p);
+    if (reducedMotion) return;
+    // every finished game ends with a handshake, right hands: the one who resigned offers first,
+    // after a mate or a flag the winner does, after a draw both together
+    const first = result.reason === 'resign' ? loser : result.winner;
+    after(delay + 200, (now) => {
+      if (now) return;
+      const clasp = solveShake(near.rigs.R, far.rigs.R);
+      [near, far].forEach((p, i) => {
+        p.endGesture();
+        // in your own eyes your back stays where it is, since your head is the camera
+        playHandshake(p.hands.R, clasp[i], first && p !== personOf(first) ? 250 : 0, mode === 'fpp' && p === viewer() ? 0.1 : p === near ? 0.5 : 0.9);
+        p.greet = { t: 0, face: (out) => worldPos(opposite(p).head, out) };
+        p.mood.head = 0;
+      });
+      idle.hold(4);
+    });
+  }
+
+  // ---- play-fighting: a slap across the table. Nothing here touches the game
+  const opposite = (p) => (p === near ? far : near);
+  const viewer = () => (viewSide > 0 ? near : far);
+  let pointers = 0;
+  const pointerDown = () => { pointers++; };
+  const pointerUp = () => { pointers = 0; };
+  canvas.addEventListener('pointerdown', pointerDown);
+  for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, pointerUp);
+
+  /** The strike is over, landed or not: out of the way within `ms`. */
+  function stopStrike(p, ms = 150) {
+    const seg = p.mover.queue[0];
+    if (!seg?.strike || !seg.lunge) return; // already on its way home
+    p.mover.abort();
+    retreat(p.mover, ms);
+    opposite(p).brace = 0;
+  }
+
+  function antic(side, kind) {
+    const p = personOf(side), to = opposite(p);
+    if (kind !== 'slap' || p.entry.photo || to.entry.photo) return false;
+    if (kings.length || pressPending === side || held?.hand.person === p || seatT < 1) return false;
+    if (p.mover.busy || p.other.busy || to.mover.queue[0]?.strike) return false;
+    p.mover.hover = null;
+    // the viewer's face is the camera: the palm stops short of the eye, to one side, so it is a flash
+    const first = mode === 'fpp' && to === viewer() && cam.look.top < 0.5;
+    const own = mode === 'fpp' && p === viewer() && cam.look.top < 0.5;
+    const eye = V(), shoulder = V();
+    const point = V(), normal = V(), x = V(), y = V(), z = V();
+    const target = () => {
+      if (first) {
+        camera.updateMatrixWorld();
+        camera.matrixWorld.extractBasis(x, y, z);
+        const clock = x.x > 0 ? 1 : -1; // which side of the screen the swinging hand comes from
+        point.setFromMatrixPosition(camera.matrixWorld).addScaledVector(z, -0.2).addScaledVector(x, 0.11 * clock).addScaledVector(y, -0.05);
+        normal.copy(z).negate().addScaledVector(x, 0.5 * clock).normalize();
+      } else {
+        to.head.updateWorldMatrix(true, false);
+        point.copy(to.cheek.at).applyMatrix4(to.head.matrixWorld);
+        normal.copy(to.cheek.out).applyQuaternion(to.head.getWorldQuaternion(facing));
+        // a finger's width short (a longer arm has a larger hand): sound and flinch sell the rest
+        const hand = p.mover.rig;
+        point.addScaledVector(normal, 0.016 + Math.max(0, hand.a + hand.b - 0.49) * 0.2).addScaledVector(to.fwd, 0.012);
+        if (own) {
+          // your eyes cannot judge depth across the table: the palm covers the cheek along your line
+          // of sight, where your arm ends comfortably, so the back stays put and nothing stretches
+          camera.getWorldPosition(eye);
+          worldPos(hand.upper, shoulder);
+          const reach = (hand.a + hand.b) * 0.96 + 0.07, far = point.clone();
+          let lo = 0, hi = 1;
+          for (let i = 0; i < 8; i++) {
+            const mid = (lo + hi) / 2;
+            if (point.lerpVectors(eye, far, mid).distanceTo(shoulder) > reach) hi = mid; else lo = mid;
+          }
+          point.lerpVectors(eye, far, lo);
+        }
+      }
+      return { point, normal };
+    };
+    playSlap(p.mover, target, () => landed(p, to, side), { short: reducedMotion, lunge: own ? 0.3 : 1 });
+    if (!reducedMotion && !first) to.brace = 1; // leans in to meet it, seated
+    return true;
+  }
+
+  function landed(p, to, side) {
+    const at = to.head.getWorldPosition(V());
+    const s = nearColor === 'w' ? 1 : -1;
+    view.onContact({ kind: 'slap', side, position: { x: s * at.x, y: at.y, z: s * at.z } });
+    to.hurt = { t: 0 };
+    to.brace = 0;
+    // the one time the camera moves for something others do: not on your own move, not from above,
+    // not while a pointer is down
+    const mine = viewSide > 0 ? nearColor : other(nearColor);
+    if (mode === 'fpp' && to === viewer() && toMove !== mine && !reducedMotion && cam.look.topTo === 0 && cam.look.top < 0.01 && !pointers && !cam.frozen()) cam.nudge();
+  }
+
+  // ---- the hand that follows the pointer
+  let held = null;
+
+  function release(ms = 110) {
+    if (!held) return;
+    const { man, hand } = held;
+    held = null;
+    hand.follow = null;
+    man.owner = null;
+    if (man.pos.distanceToSquared(man.home) > 1e-7) glide(man, ms, 0.015);
+    goHome(hand);
+  }
+
+  function select(sq) {
+    if (!sq) return release();
+    if (held?.man.square === sq) return;
+    release();
+    const man = map.get(sq);
+    if (!man) return;
+    const hand = personOf(man.color).mover;
+    ungilde(man);
+    stopStrike(opposite(hand.person));
+    abortHand(hand, 90, man);
+    humans.add(man.color);
+    lastSelected = man;
+    cam.calm();
+    const near = hand.hover === man && hand.wrist.distanceTo(hand.grip(V(man.pos.x, man.pos.y + man.gripY + 0.035, man.pos.z), man.gripR).wrist) < 0.05;
+    hand.hover = null;
+    man.owner = hand;
+    held = {
+      man, hand, mode: 'sel', t: 0, reach: near ? 32 : 62, rt: 0, grip: V(), goal: man.pos.clone(), back: V(),
+      from: { wrist: hand.wrist.clone(), quat: hand.quat.clone(), pose: hand.pose.map((q) => q.clone()) },
+    };
+    const d = held;
+    hand.follow = (dt) => {
+      d.t += dt * 1000;
+      if (d.mode === 'drag') man.pos.copy(d.goal);
+      else {
+        const lift = 0.012 * smooth(d.reach, d.reach + 70, d.t);
+        if (d.mode === 'back') {
+          d.rt = Math.min(1, d.rt + dt / 0.15);
+          man.pos.lerpVectors(d.back, man.home, minJerk(d.rt));
+          man.pos.y = Math.max(man.pos.y, man.home.y + lift);
+          if (d.rt >= 1) d.mode = 'sel';
+        } else man.pos.set(man.home.x, man.home.y + lift, man.home.z);
+      }
+      if (d.t < d.reach) {
+        const u = d.t / d.reach;
+        d.grip.set(man.pos.x, man.pos.y + man.gripY, man.pos.z);
+        const g = hand.grip(d.grip, man.gripR, u < 0.55 ? 0.009 : 0);
+        g.arc = 0.035;
+        hand.toward(u, d.from, g);
+      } else hand.lock(man);
+    };
+  }
+
+  function hover(sq) {
+    const man = sq && !held ? map.get(sq) : null;
+    for (const p of people) p.mover.hover = man && personOf(man.color) === p && !p.mover.busy ? man : null;
+    if (man) cam.calm();
+  }
+
+  let touching = false;
+  let toMove = null; // whose clock runs
+  const ray = new THREE.Raycaster();
+  const ndc = new THREE.Vector2();
+  const hitPoint = V();
+  const box = new THREE.Box3();
+  function castRay(clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    ndc.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+    camera.updateMatrixWorld();
+    ray.setFromCamera(ndc, camera);
+  }
+  const onPlane = (y) => {
+    const t = (y - ray.ray.origin.y) / ray.ray.direction.y;
+    return t > 0 ? ray.ray.at(t, hitPoint) : null;
+  };
+
+  function drag(sq, clientX, clientY) {
+    if (held?.man.square !== sq) select(sq);
+    if (!held) return;
+    castRay(clientX, clientY);
+    if (!onPlane(TOP)) return;
+    held.mode = 'drag';
+    // the man's footprint is exactly under the pointer; a finger gets it lifted clear
+    held.goal.set(clamp(hitPoint.x, -0.29, 0.29), TOP + (touching ? 0.085 : 0.02), clamp(hitPoint.z, -0.29, 0.29));
+    held.man.pos.copy(held.goal);
+  }
+
+  /** Illegal or cancelled drop: back to its square in 150 ms, still in the fingers if still selected. */
+  function drop() {
+    if (!held || held.mode !== 'drag') return;
+    if (marks.selected === held.man.square) {
+      held.mode = 'back';
+      held.rt = 0;
+      held.back.copy(held.man.pos);
+    } else release(150);
+  }
+
+  // ---- idle life
+  const idle = (() => {
+    let think = null, thinkFor = 0, nextGesture = 0, glanceIn = 3, lookFor = 0, holdFor = 0;
+    let watching = null, watchFor = 0;
+    const low = {};
+    const eye = V(), dart = V();
+    let dartIn = 0;
+    return {
+      reset() { think = null; watching = null; holdFor = 0; low.w = low.b = false; },
+      hold(s) { holdFor = s; },
+      over() { cam.glanceAt(() => worldPos(far.head, eye), 1.4); },
+      thinking(color, on) {
+        if (on) { think = color; thinkFor = 0; nextGesture = 4; }
+        else if (think === color) { think = null; personOf(color).endGesture(); }
+      },
+      low(color, on) { low[color] = on; },
+      moved(man, event) {
+        watching = man;
+        watchFor = 1.6;
+        if (event.check && !event.mate) {
+          const p = personOf(other(event.side));
+          p.mood.lean = -7;
+          after(1800, () => { p.mood.lean = 0; });
+        }
+      },
+      pressed(color) {
+        personOf(color).endGesture();
+      },
+      update(dt) {
+        holdFor -= dt;
+        watchFor -= dt;
+        dartIn -= dt;
+        if (dartIn <= 0) { // the small jumps a living eye never stops making
+          dartIn = 0.25 + Math.random() * 0.7;
+          dart.set((Math.random() - 0.5) * 0.02, (Math.random() - 0.5) * 0.012, (Math.random() - 0.5) * 0.02);
+        }
+        if (holdFor > 0) return;
+        for (const p of people) {
+          const color = p === near ? nearColor : other(nearColor);
+          if (p.mood.head === 0 && p.mood.lean >= 0) p.mood.lean = low[color] ? 9 : think === color && thinkFor > 2 ? 4 : 0;
+          const opponent = p === (viewSide > 0 ? far : near);
+          const busy = people.find((q) => q !== p && (q.mover.queue.length || q.mover.follow)) || (p.mover.queue.length ? p : null);
+          const foe = opposite(p);
+          if (held) p.lookAt.copy(held.man.pos);
+          // whoever swings and whoever is swung at keep their eyes on each other, as does the offended
+          else if (p.mover.queue[0]?.strike || foe.mover.queue[0]?.strike || p.hurt?.t > 0.22) worldPos(foe.head, p.lookAt);
+          else if (busy) p.lookAt.copy(busy.mover.wrist).setY(TOP);
+          else if (watching && watchFor > 0) p.lookAt.copy(watching.pos).setY(TOP);
+          else if (opponent) {
+            // board, board, board, then a look at whoever sits across
+            glanceIn -= dt;
+            lookFor -= dt;
+            if (glanceIn <= 0) { glanceIn = 6 + Math.random() * 8; lookFor = 1.2 + Math.random(); }
+            if (lookFor > 0) { // at the person across the table, not at a spectator's camera
+              if (mode === 'spectator') worldPos((p === near ? far : near).head, p.lookAt);
+              else p.lookAt.copy(camera.position);
+            }
+            else if (Math.random() < dt * 0.6) p.lookAt.set((Math.random() - 0.5) * 0.4, TOP, (Math.random() - 0.5) * 0.35);
+          } else p.lookAt.set(0, TOP, 0);
+          p.dart = dart;
+        }
+        if (think) {
+          thinkFor += dt;
+          const p = personOf(think);
+          if (thinkFor > nextGesture && !p.mover.busy && (p !== (viewSide > 0 ? near : far) || mode === 'spectator')) {
+            p.play('think');
+            nextGesture = thinkFor + 16 + Math.random() * 8;
+          }
+        }
+      },
+    };
+  })();
+
+  // ---- the seated head
+  let mode = 'fpp';
+  let viewSide = 1;
+  let seatFrom = 1;
+  let seatT = 1;
+  let size = { w: 1, h: 1 };
+  const portrait = () => size.w < size.h;
+  const fits = new Map();
+  const orbit = { yaw: 1.33, pitch: 0.2, dist: 2.05 };
+  const NECK = V(0, 0.09, -0.08); // eyes, seen from the neck pivot
+
+  function framing(side) {
+    const k = side * (portrait() ? 2 : 1);
+    if (!fits.has(k)) fits.set(k, fitView([0, SEAT.eyeY, side * SEAT.eyeZ], framePoints(side, portrait()), size.w / size.h, -side, 1.085));
+    return fits.get(k);
+  }
+
+  const cam = (() => {
+    const glance = { yaw: spring(0, 14, 0.86), pitch: spring(0, 14, 0.86), until: 0, at: null };
+    const focus = spring(1.3, 13, 1), range = spring(0.55, 13, 1);
+    const look = { yaw: 0, pitch: 0, vy: 0, vp: 0, zoom: 1, holding: false, since: 9, top: 0, topTo: 0 };
+    let time = 0;
+    const base = { eye: V(), yaw: 0, pitch: 0, fov: 60 }, above = { eye: V(), yaw: 0, pitch: 0, fov: 60 };
+    const e1 = new THREE.Euler(0, 0, 0, 'YXZ');
+    const q1 = new THREE.Quaternion(), pivot = V(), offset = V(), probe = V(), target = V();
+    const test = new THREE.PerspectiveCamera();
+    const corners = [-1, 1].flatMap((x) => [-1, 1].map((z) => V(x * 4 * SQ, TOP, z * 4 * SQ)));
+
+    function baseFor(side, out) {
+      const fit = framing(side);
+      out.eye.set(0, SEAT.eyeY, side * SEAT.eyeZ);
+      out.yaw = side > 0 ? 0 : Math.PI;
+      out.pitch = fit.pitch;
+      out.fov = fit.fov;
+      return out;
+    }
+
+    /** Head pose: the look turns about the neck, so the eyes travel a little with it. */
+    function pose(out, b, yaw, pitch) {
+      e1.set(b.pitch, b.yaw, 0);
+      pivot.copy(NECK).applyEuler(e1).negate().add(b.eye);
+      e1.set(b.pitch + pitch, b.yaw + yaw, 0);
+      out.quaternion.setFromEuler(e1);
+      out.position.copy(NECK).applyEuler(e1).add(pivot);
+      return out;
+    }
+
+    const inFrame = () => {
+      test.updateMatrixWorld(true);
+      test.updateProjectionMatrix();
+      return corners.every((c) => { probe.copy(c).project(test); return Math.abs(probe.x) < 0.995 && Math.abs(probe.y) < 0.995; });
+    };
+
+    /** Largest share of a wanted glance that keeps all sixty-four squares in view. */
+    function allowed(yaw, pitch) {
+      test.fov = base.fov;
+      test.aspect = size.w / size.h;
+      let lo = 0, hi = 1;
+      pose(test, base, yaw, pitch);
+      if (inFrame()) return 1;
+      for (let i = 0; i < 6; i++) {
+        const mid = (lo + hi) / 2;
+        pose(test, base, yaw * mid, pitch * mid);
+        if (inFrame()) lo = mid; else hi = mid;
+      }
+      return lo;
+    }
+
+    const frozen = () => !!held || people.some((p) => p.mover.hover);
+    let jolt = 1; // seconds / 0.25 since the camera was knocked
+
+    return {
+      nudge() { jolt = 0; },
+      look,
+      frozen,
+      springs: { glance, focus, range },
+      reset() {
+        glance.yaw.set(0); glance.pitch.set(0); focus.set(1.3); range.set(0.55);
+        glance.at = null;
+        look.yaw = look.pitch = look.vy = look.vp = 0;
+        look.zoom = 1;
+        jolt = 1;
+      },
+      /** A pointer is doing something: forget any glance. */
+      calm() { glance.at = null; glance.until = 0; glance.yaw.to = glance.pitch.to = 0; },
+      glanceAt(where, seconds) {
+        if (reducedMotion || mode !== 'fpp' || frozen() || seatT < 1) return;
+        glance.at = where;
+        glance.until = seconds;
+        glance.scale = null;
+      },
+      drag(dx, dy) {
+        const k = rad(camera.fov) / size.h; // the view follows the pointer one to one
+        look.holding = true;
+        look.since = 0;
+        look.yaw = clamp(look.yaw + dx * k, -rad(45), rad(45));
+        look.vy = look.vy * 0.5 + dx * k * 30;
+        let dp = dy * k;
+        // looking further down brings the head over the board, up to straight above it
+        if (look.topTo > 0 || look.pitch + dp < -rad(6)) {
+          const t = look.topTo - dp * 3;
+          look.topTo = clamp(t, 0, 1);
+          dp = t < 0 ? -t / 3 : 0;
+          look.vp = 0;
+        }
+        look.pitch = clamp(look.pitch + dp, -rad(15), rad(20));
+        look.vp = look.vp * 0.5 + dp * 30;
+      },
+      update(dt) {
+        const spectator = mode === 'spectator';
+        if (spectator) {
+          const d = orbit.dist;
+          camera.position.set(Math.sin(orbit.yaw) * Math.cos(orbit.pitch) * d, 0.93 + Math.sin(orbit.pitch) * d, Math.cos(orbit.yaw) * Math.cos(orbit.pitch) * d);
+          camera.lookAt(0.02, 0.9, 0);
+          camera.fov = portrait() ? 68 : 40;
+          camera.updateProjectionMatrix();
+          focus.set(1 / Math.max(1, camera.position.length() - 0.2));
+          range.set(0.22);
+          return;
+        }
+        baseFor(viewSide, base);
+        const hold = frozen() && seatT >= 1;
+        if (!hold) {
+          time += dt;
+          // glance: the angle from here to the thing, a quarter of it, never more than 4 degrees
+          if (glance.at && (glance.until -= dt) > 0) {
+            target.copy(glance.at()).sub(base.eye);
+            const flat = Math.hypot(target.x, target.z);
+            let yaw = Math.atan2(-target.x, -target.z) - base.yaw;
+            yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw));
+            yaw = clamp(yaw * 0.22, -rad(4), rad(4));
+            const pitch = clamp((Math.atan2(target.y, flat) - base.pitch) * 0.16, -rad(2.5), rad(4));
+            if (glance.scale == null) glance.scale = allowed(yaw, pitch);
+            glance.yaw.to = yaw * glance.scale;
+            glance.pitch.to = pitch * glance.scale;
+          } else {
+            glance.at = null;
+            glance.yaw.to = glance.pitch.to = 0;
+          }
+          glance.yaw.step(dt);
+          glance.pitch.step(dt);
+          look.top = reducedMotion ? look.topTo : look.top + (look.topTo - look.top) * (1 - Math.exp(-dt * 14));
+          // look-around: inertia for a moment after release, then back to the board
+          if (!look.holding) {
+            look.since += dt;
+            look.yaw = clamp(look.yaw + look.vy * dt, -rad(45), rad(45));
+            look.pitch = clamp(look.pitch + look.vp * dt, -rad(15), rad(20));
+            const fade = Math.exp(-dt * 7);
+            look.vy *= fade;
+            look.vp *= fade;
+            if (look.since > 1.5) {
+              const back = Math.exp(-dt * 3.5);
+              look.yaw *= back;
+              look.pitch *= back;
+            }
+          }
+        }
+        let b = base;
+        if (seatT < 1) {
+          // one arc round the side of the table away from the clock
+          seatT = Math.min(1, seatT + dt / 0.9);
+          const a = baseFor(seatFrom, gliding);
+          const e = minJerk(seatT);
+          const angle = (seatFrom > 0 ? 0 : Math.PI) - e * Math.PI;
+          const radius = SEAT.eyeZ + Math.sin(e * Math.PI) * 0.25;
+          gliding2.eye.set(Math.sin(angle) * radius, SEAT.eyeY + Math.sin(e * Math.PI) * 0.22, Math.cos(angle) * radius);
+          gliding2.yaw = angle;
+          gliding2.pitch = a.pitch + (base.pitch - a.pitch) * e;
+          gliding2.fov = a.fov + (base.fov - a.fov) * e;
+          b = gliding2;
+        }
+        if (look.top > 0.0005) {
+          const e = minJerk(look.top);
+          const tan = Math.tan(rad(b.fov) / 2) * Math.min(1, size.w / size.h);
+          above.eye.set(b.eye.x * 0.03, TOP + 0.32 / tan, b.eye.z * 0.03).sub(b.eye).multiplyScalar(e).add(b.eye);
+          above.yaw = b.yaw;
+          above.pitch = b.pitch + (-rad(88) - b.pitch) * e;
+          above.fov = b.fov;
+          b = above;
+        }
+        // breathing and a slow, never repeating drift of posture: under 2 mm and 0.15 degrees
+        const still_ = reducedMotion ? 0 : 1;
+        const breath = Math.sin(time * Math.PI * 0.5) * 0.0011 * still_;
+        const dy = rad(0.07) * (Math.sin(time * 0.37) * 0.6 + Math.sin(time * 0.91 + 1.3) * 0.4) * still_;
+        const dp = rad(0.06) * (Math.sin(time * 0.29 + 2) * 0.6 + Math.sin(time * 0.77) * 0.4) * still_;
+        const seated = 1 - look.top; // from above there is nothing to turn toward
+        pose(camera, b, (look.yaw + glance.yaw.x) * seated + dy, (look.pitch + glance.pitch.x) * seated + dp);
+        camera.position.y += breath;
+        camera.position.x += 0.0008 * Math.sin(time * 0.53) * still_;
+        if (jolt < 1) {
+          jolt = Math.min(1, jolt + dt / 0.25);
+          const k = frozen() || pointers ? 0 : jolt < 0.16 ? jolt / 0.16 : ((1 - jolt) / 0.84) ** 2;
+          camera.quaternion.premultiply(q1.setFromAxisAngle(UP, viewSide * rad(1.2) * k));
+          camera.position.x -= 0.006 * k;
+        }
+        camera.fov = Math.max(Math.min(40, b.fov), b.fov * look.zoom);
+        camera.updateProjectionMatrix();
+        // refocus like eyes: onto the face when looking up, onto the board whenever hands are on it
+        const up = glance.pitch.to > rad(1.5) || look.pitch > rad(5);
+        const face = !frozen() && up;
+        focus.to = face ? 1 / camera.position.distanceTo(worldPos((viewSide > 0 ? far : near).head, probe)) : 1.3 + (1 / (camera.position.y - TOP) - 1.3) * look.top;
+        range.to = face ? 0.16 : 0.55; // on the board: everything from the near rank to the far one
+        focus.step(dt);
+        range.step(dt);
+        // your own head and torso are not in your eyes
+        const own = (seatT < 0.5 ? seatFrom : viewSide) > 0 ? near : far;
+        for (const p of people) for (const part of ['head', 'eyes', 'hair', 'body']) if (p.parts[part]) p.parts[part].visible = p !== own;
+      },
+    };
+  })();
+  const gliding = { eye: V(), yaw: 0, pitch: 0, fov: 60 };
+  const gliding2 = { eye: V(), yaw: 0, pitch: 0, fov: 60 };
+
+  // ---- marks: light and inlay on the wood, pooled so nothing is built during play
+  const marksGroup = new THREE.Group();
+  scene.add(marksGroup);
+  let marks = {};
+  const soft_ = (draw) => canvasTexture(256, draw);
+  const rounded = (g, inset, r) => {
+    g.beginPath();
+    g.roundRect(inset, inset, 256 - inset * 2, 256 - inset * 2, r);
+  };
+  const tex = {
+    fill: soft_((g) => { g.filter = 'blur(9px)'; g.fillStyle = '#fff'; rounded(g, 16, 14); g.fill(); }),
+    frame: soft_((g) => { g.filter = 'blur(2px)'; g.strokeStyle = '#fff'; g.lineWidth = 11; rounded(g, 13, 16); g.stroke(); }),
+    dot: soft_((g) => { g.filter = 'blur(3px)'; g.fillStyle = '#fff'; g.beginPath(); g.arc(128, 128, 36, 0, 7); g.fill(); }),
+    ring: soft_((g) => { g.filter = 'blur(2px)'; g.strokeStyle = '#fff'; g.lineWidth = 15; g.beginPath(); g.arc(128, 128, 112, 0, 7); g.stroke(); }),
+    glow: soft_((g) => {
+      const r = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+      r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.55, 'rgba(255,255,255,0.7)'); r.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+    }),
+  };
+  const ink = (color, opacity, extra) => new THREE.MeshBasicMaterial({ color, opacity, transparent: true, depthWrite: false, toneMapped: false, ...extra });
+  const KINDS = {
+    //        material                                                      size        lift    pool
+    last: [ink(0xd9932f, 0.34, { alphaMap: tex.fill }), SQ, 0.0003, 2],
+    mark: [ink(0x8e2a14, 0.5, { alphaMap: tex.fill }), SQ, 0.00035, 16],
+    selected: [ink(0xe8a53a, 0.55, { alphaMap: tex.fill }), SQ, 0.0004, 1],
+    check: [ink(0xc4180a, 0.9, { alphaMap: tex.glow }), SQ * 1.35, 0.0005, 1],
+    dot: [ink(0x1f1006, 0.62, { alphaMap: tex.dot }), SQ, 0.0006, 30],
+    ring: [ink(0x241205, 0.66, { alphaMap: tex.ring }), SQ, 0.0007, 12],
+    over: [ink(0xf6e2bc, 0.8, { alphaMap: tex.frame }), SQ, 0.0009, 1],
+    cursor: [ink(0xffcf70, 0.95, { alphaMap: tex.frame }), SQ * 1.08, 0.0011, 1],
+  };
+  const plane = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  const pools = Object.fromEntries(Object.entries(KINDS).map(([name, [material, s, , n]]) => [name, Array.from({ length: n }, () => {
+    const m = new THREE.Mesh(plane, material);
+    m.scale.set(s, 1, s);
+    m.visible = false;
+    m.renderOrder = 2;
+    marksGroup.add(m);
+    return m;
+  })]));
+  const arrowInk = ink(0x8f4f08, 0.74, { side: THREE.DoubleSide });
+  const arrowCache = new Map();
+  const arrows = new THREE.Group();
+  marksGroup.add(arrows);
+  /** A flat inlaid arrow; a knight's turns the corner. */
+  function arrow(from, to) {
+    const k = `${nearColor}${from}${to}`;
+    if (!arrowCache.has(k)) {
+      const a = squareAt(from), b = squareAt(to);
+      const df = Math.abs(to.charCodeAt(0) - from.charCodeAt(0)), dr = Math.abs(to[1] - from[1]);
+      const path = [a];
+      if ((df === 1 && dr === 2) || (df === 2 && dr === 1)) path.push(dr === 2 ? V(a.x, a.y, b.z) : V(b.x, a.y, a.z));
+      path.push(b);
+      const w = 0.0075, head = 0.021, pts = [], tri = (p, q, r) => pts.push(p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z);
+      for (let i = 0; i < path.length - 1; i++) {
+        const dir = path[i + 1].clone().sub(path[i]).normalize();
+        const n = V(dir.z, 0, -dir.x).multiplyScalar(w);
+        const s = path[i].clone().addScaledVector(dir, i === 0 ? SQ * 0.38 : -w);
+        const e = path[i + 1].clone().addScaledVector(dir, i === path.length - 2 ? -head * 1.4 : w);
+        tri(s.clone().add(n), s.clone().sub(n), e.clone().add(n));
+        tri(e.clone().add(n), s.clone().sub(n), e.clone().sub(n));
+        if (i === path.length - 2) {
+          const tip = path[i + 1].clone().addScaledVector(dir, head * 0.25);
+          tri(e.clone().addScaledVector(n, 2.6), e.clone().addScaledVector(n, -2.6), tip);
+        }
+      }
+      const geometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+      const m = new THREE.Mesh(geometry, arrowInk);
+      m.position.y = 0.0012;
+      m.renderOrder = 3;
+      arrowCache.set(k, m);
+    }
+    return arrowCache.get(k);
+  }
+  function syncMarks() {
+    const used = {};
+    const put = (kind, sq) => {
+      const i = (used[kind] = (used[kind] || 0) + 1) - 1;
+      const m = pools[kind][i];
+      if (!m) return;
+      squareAt(sq, m.position).y += KINDS[kind][2];
+      m.visible = true;
+    };
+    if (marks.last) { put('last', marks.last.from); put('last', marks.last.to); }
+    if (marks.selected) put('selected', marks.selected);
+    if (marks.check) put('check', marks.check);
+    for (const sq of marks.highlights || []) put('mark', sq);
+    for (const t of marks.targets || []) {
+      put(t.capture ? 'ring' : 'dot', t.square);
+    }
+    if (marks.over) put('over', marks.over);
+    if (marks.cursor) put('cursor', marks.cursor);
+    for (const [kind, pool] of Object.entries(pools)) pool.forEach((m, i) => { m.visible = i < (used[kind] || 0); });
+    arrows.clear();
+    for (const a of marks.arrows || []) arrows.add(arrow(a.from, a.to));
+  }
+
+  // ---- picking
+  const squareUnder = (p) => {
+    if (!p) return null;
+    const s = nearColor === 'w' ? 1 : -1;
+    const f = Math.floor((s * p.x) / SQ + 4), r = Math.floor(4 - (s * p.z) / SQ);
+    return f >= 0 && f < 8 && r >= 0 && r < 8 ? String.fromCharCode(97 + f) + (r + 1) : null;
+  };
+  const screenOf = (sq) => {
+    const r = canvas.getBoundingClientRect();
+    camera.updateMatrixWorld();
+    const p = squareAt(sq).project(camera);
+    return { x: ((p.x + 1) / 2) * r.width + r.left, y: ((1 - p.y) / 2) * r.height + r.top };
+  };
+
+  /** The square of the nearest man, among those allowed, whose mesh is under the pointer. */
+  function manUnder(allowed) {
+    let square = null, best = Infinity;
+    for (const [sq, man] of map) {
+      if (!allowed(man, sq)) continue;
+      const hit = ray.intersectObject(man.mesh, true)[0];
+      if (hit && hit.distance < best) { best = hit.distance; square = sq; }
+    }
+    return square;
+  }
+
+  function pick(clientX, clientY, { touch = false, targets = [] } = {}) {
+    touching = touch;
+    cam.calm();
+    castRay(clientX, clientY);
+    const c = clockGroup.position;
+    box.min.set(c.x + 0.30, TABLE, c.z - 0.19);
+    box.max.set(c.x + 0.48, TABLE + 0.14, c.z + 0.19);
+    if (ray.ray.intersectBox(box, hitPoint)) { // only when nothing nearer is under the pointer
+      const at = hitPoint.distanceTo(ray.ray.origin);
+      const onBoard = squareUnder(onPlane(TOP)) ? hitPoint.distanceTo(ray.ray.origin) : Infinity;
+      const onMan = ray.intersectObjects([...map.values()].map((m) => m.mesh))[0]?.distance ?? Infinity;
+      if (at < Math.min(onBoard, onMan)) return { kind: 'clock' };
+    }
+    const flat = squareUnder(onPlane(TOP));
+    const aim = targets.includes(flat) ? flat : null;
+    const side = toMove || (viewSide > 0 ? nearColor : other(nearColor));
+    let sq = null, own = null;
+    if (held?.mode === 'drag') sq = aim || manUnder((m, s) => targets.includes(s)) || flat;
+    else {
+      if (targets.length) {
+        // the chosen piece or a victim seen on top, else a legal square even behind a tall piece
+        const top = manUnder(() => true);
+        sq = top && (map.get(top) === held?.man || targets.includes(top)) ? top : aim;
+      }
+      if (!sq) sq = own = manUnder((m) => m.color === side);
+      if (!sq) sq = manUnder((m) => m.color !== side) || flat;
+    }
+    if (touch && !own && targets.length && !targets.includes(sq)) {
+      let near24 = 24;
+      for (const t of targets) {
+        const p = screenOf(t);
+        const d = Math.hypot(p.x - clientX, p.y - clientY);
+        if (d < near24) { near24 = d; sq = t; }
+      }
+    }
+    if (!sq) return null;
+    const man = map.get(sq);
+    return man ? { kind: 'square', square: sq, piece: { type: man.type, color: man.color } } : { kind: 'square', square: sq };
+  }
+
+  // ---- thinning the own arm over squares that matter
+  const probe = V(), eyeTurn = new THREE.Quaternion();
+  function cutHoles(dt) {
+    const mine = viewSide > 0 ? near : far;
+    faceLight.intensity = mode === 'fpp' ? place.face.intensity : 0; // from the side it has nobody to follow and would light the board
+    for (const p of people) {
+      const own = p === mine && mode === 'fpp' && seatT >= 1;
+      // in your own eyes the shoulders stay back and the arm does the reaching
+      p.bend = own ? 0.4 : 1;
+      p.maxStretch = own ? 1.7 : 1.35;
+      p.sprawl(!own); // the one you look at rests both hands beside the board
+      if (!own && mode === 'fpp') {
+        const z = p === near ? 1 : -1;
+        worldPos((p === near ? near : far).head, faceLight.target.position);
+        // from the side and a little forward: shape for a nose and a cheek, without a hard edge down the chin
+        faceLight.position.set(-0.8 * z, faceLight.target.position.y + 0.05, faceLight.target.position.z + z * 0.25);
+        faceLight.target.updateMatrixWorld();
+        // the catchlight rides just above the iris, on the side the face light comes from
+        const e = camera.matrixWorld.elements;
+        glints.get(p).copy(p.eyeFwd[0]).applyQuaternion(p.eyes[0].getWorldQuaternion(eyeTurn))
+          .addScaledVector(probe.set(e[4], e[5], e[6]), 0.36).addScaledVector(probe.set(e[0], e[1], e[2]), -0.05 * z)
+          .transformDirection(camera.matrixWorldInverse);
+      }
+      const u = holes.get(p);
+      u.uCut.value = own ? 0.1 : 0;
+      // your own arm thins whenever it has left its rest, except to shake hands; the other player's stays solid
+      const away = (h) => h.hover || h.wrist.distanceToSquared(h.restWrist) > 0.0009;
+      const working = own && (held?.hand.person === p || (![p.mover, p.other].some((h) => h.queue.some((q) => q.solid)) && (p.mover.queue.length > 0 || away(p.mover) || away(p.other))));
+      u.uSolid.value = clamp(u.uSolid.value + (held?.hand.person === p ? dt : -dt) / 0.08, 0, 1);
+      u.uFade.value = clamp(u.uFade.value + (working ? dt : -dt) / 0.08, 0, 1);
+      under.get(p).visible = own;
+      if (!own) continue;
+      camera.updateMatrixWorld();
+      ['R', 'L'].forEach((S, i) => worldPos(p.rigs[S].upper, u.uShoulder.value[i]).applyMatrix4(camera.matrixWorldInverse));
+      if (held?.hand.person === p) {
+        gripAt.copy(held.man.pos).y += held.man.gripY;
+      }
+      u.uGrip.value.copy(gripAt).applyMatrix4(camera.matrixWorldInverse);
+    }
+  }
+
+  // ---- post
+  let composer = null, focusPass = null;
+  const finish = new ShaderPass(FinishShader);
+  function buildPost() {
+    composer?.passes.forEach((pass) => pass.dispose?.());
+    composer?.dispose();
+    composer = focusPass = null;
+    const t = TIERS[level];
+    mirrored.visible = level !== 'low'; // the phone tier keeps its draw calls
+    if (!t.post) return;
+    composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }));
+    focusPass = new SceneFocusPass(scene, camera);
+    composer.addPass(focusPass);
+    if (t.ao) {
+      const ao = new GTAOPass(scene, camera, 1, 1);
+      ao.updateGtaoMaterial({ radius: 0.045, distanceExponent: 1.4, thickness: 0.02, samples: 8, distanceFallOff: 1, scale: 1.25 });
+      ao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 8 });
+      ao.blendIntensity = 0.95;
+      // flat overlays and the photograph are not surfaces that occlude, and hair cards would
+      // count as solid plates (this pass ignores their transparency)
+      const hide = ao._overrideVisibility.bind(ao), show = ao._restoreVisibility.bind(ao);
+      const flats = [room, mirrored, clockShade, decals, marksGroup, catcher, ...floorShade, ...under.values(), ...shells, ...people.map((p) => p.parts.hair).filter(Boolean)];
+      let were = [];
+      ao._overrideVisibility = () => {
+        hide();
+        // a see-through arm must not darken the board behind it
+        const all = [...flats, ...people.filter((p) => holes.get(p).uFade.value > 0.02).map((p) => p.parts.arms)];
+        were = all.map((o) => [o, o.visible]);
+        for (const o of all) o.visible = false;
+      };
+      ao._restoreVisibility = () => { show(); for (const [o, visible] of were) o.visible = visible; };
+      // contact occlusion is soft: half resolution costs a quarter and looks the same
+      const sized = ao.setSize.bind(ao);
+      ao.setSize = (w, h) => sized(Math.ceil(w / 2), Math.ceil(h / 2));
+      composer.addPass(ao);
+    }
+    composer.addPass(new OutputPass());
+    composer.addPass(finish);
+  }
+
+  function resize() {
+    const w = canvas.clientWidth || 1, h = canvas.clientHeight || 1;
+    size = { w, h };
+    const t = TIERS[level];
+    const dpr = Math.min(window.devicePixelRatio || 1, t.dpr[Math.min(dprStep, t.dpr.length - 1)]);
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h, false);
+    if (composer) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(w, h);
+      focusPass.uniforms.texel.value.set(1 / (w * dpr), 1 / (h * dpr));
+      focusPass.uniforms.radius.value = 7 * dpr * (h / 900);
+    }
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    key.shadow.needsUpdate = true;
+    fits.clear();
+  }
+
+  function applyTier() {
+    const t = TIERS[level];
+    if (key.shadow.mapSize.x !== t.shadow) {
+      key.shadow.mapSize.set(t.shadow, t.shadow);
+      key.shadow.map?.dispose();
+      key.shadow.map = null;
+    }
+    buildPost();
+    resize();
+  }
+
+  // ---- frame
+  let last = 0;
+  let ticks = 0;
+  const frames = new Float32Array(90);
+  let count = 0;
+  let fps = 0;
+  let stats = { draws: 0, triangles: 0 };
+  let adapt = !tier;
+  let rockerAngle = 0;
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), qt = new THREE.Quaternion(), s3 = V(), p3 = V();
+
+  function placePieces(dt) {
+    for (const man of men) {
+      man.mesh.visible = !man.hidden;
+      if (man.held) {
+        man.held.palm(man.pos);
+        man.pos.y -= man.h * 0.45;
+        man.tilt.set(0.25, 0, 0.1);
+      }
+      man.mesh.position.copy(man.pos);
+      man.mesh.quaternion.setFromAxisAngle(UP, man.yaw);
+      const angle = man.tilt.length();
+      if (angle > 1e-4) man.mesh.quaternion.premultiply(qt.setFromAxisAngle(p3.set(man.tilt.z, 0, -man.tilt.x).normalize(), angle));
+    }
+    for (const k of kings) {
+      // the mated king rocks over the edge of its base and lands
+      k.t = Math.min(1, k.t + dt / 0.62);
+      const bounce = k.t < 0.72 ? (k.t / 0.72) ** 2 : 1 - Math.sin(((k.t - 0.72) / 0.28) * Math.PI) * 0.07;
+      const a = bounce * (Math.PI / 2 - Math.atan2(0.004, k.man.h));
+      p3.set(k.man.pos.x, k.man.pos.y, k.man.pos.z).addScaledVector(k.dir, k.man.baseR);
+      qt.setFromAxisAngle(s3.set(k.dir.z, 0, -k.dir.x), a);
+      k.man.mesh.position.sub(p3).applyQuaternion(qt).add(p3);
+      k.man.mesh.quaternion.premultiply(qt);
+      if (!k.hit && k.t >= 0.72) {
+        k.hit = true;
+        contact('topple', k.man);
+      }
+    }
+    let i = 0;
+    for (const man of men) {
+      const floor = Math.abs(man.pos.x) < HALF && Math.abs(man.pos.z) < HALF ? TOP : TABLE;
+      reflect(man.twin, man.mesh, floor);
+      if (man.hidden) man.twin.visible = false;
+      if (man.hidden || i >= 64) continue;
+      const s = man.baseR * 3.2 * Math.max(0, 1 - (man.pos.y - floor) / 0.09);
+      m4.compose(p3.set(man.pos.x, floor + 0.0004, man.pos.z), q.identity(), s3.set(s, 1, s));
+      decals.setMatrixAt(i++, m4);
+    }
+    decals.count = i;
+    decals.instanceMatrix.needsUpdate = true;
+  }
+
+  const quiet = () => !held && !glides.length && seatT >= 1 && people.every((p) => !p.mover.busy);
+
+  function watchFrameTime(ms) {
+    frames[count++ % 90] = ms;
+    if (count % 90) return;
+    const median = Float32Array.from(frames).sort()[45];
+    fps = Math.round(1000 / median);
+    if (!adapt || median <= (level === 'low' ? 34 : 18) || !quiet()) return;
+    // lower the internal resolution in small steps before any effect is dropped
+    if (dprStep < TIERS[level].dpr.length - 1) dprStep++;
+    else if (level !== 'low') { level = level === 'high' ? 'medium' : 'low'; dprStep = 0; applyTier(); return; }
+    resize();
+  }
+
+  function frame(now = performance.now()) {
+    const dt = last ? Math.min(0.1, Math.max(0, (now - last) / 1000)) : 1 / 60;
+    if (last) watchFrameTime(now - last);
+    last = now;
+    for (let i = timers.length - 1; i >= 0; i--) {
+      timers[i].ms -= dt * 1000;
+      if (timers[i].ms <= 0) timers.splice(i, 1)[0].fn(false);
+    }
+    for (let i = glides.length - 1; i >= 0; i--) {
+      const g = glides[i];
+      g.t = Math.min(1, g.t + (dt * 1000) / g.ms);
+      g.man.pos.lerpVectors(g.from, g.man.home, minJerk(g.t));
+      g.man.pos.y += g.arc * Math.sin(Math.PI * g.t);
+      g.man.tilt.set(0, 0, 0);
+      if (g.t >= 1) glides.splice(i, 1);
+    }
+    idle.update(dt);
+    for (const p of people) p.update(dt, now);
+    placePieces(dt);
+    dip(dt);
+    cam.update(dt);
+    cutHoles(dt);
+    // straight above, lamp highlights lie as pale patches beside the board and reflections trail
+    // off the corner pieces like motion blur: flag both off as the head comes over
+    const flag = mode === 'fpp' ? Math.min(1, cam.look.top * 1.8) : 0;
+    shine.value = (1 - flag) * place.gloss;
+    for (const m of lacquer) {
+      m.userData.gloss ??= [m.specularIntensity, m.clearcoat];
+      [m.specularIntensity, m.clearcoat] = m.userData.gloss.map((g) => g * (1 - 0.85 * flag) * place.gloss);
+    }
+    rocker.rotation.x += (rockerAngle - rocker.rotation.x) * (1 - Math.exp(-dt * 30));
+    const tall = portrait() && mode === 'fpp';
+    const at = tall ? clockAt(viewSide, true) : null;
+    clockGroup.position.set(at ? at[0] - 0.39 : 0, 0, at ? at[2] : 0);
+    clockShine.position.copy(clockGroup.position);
+    if (focusPass) {
+      focusPass.uniforms.focus.value = cam.springs.focus.x;
+      focusPass.uniforms.range.value = cam.springs.range.x;
+      finish.uniforms.time.value = (now % 977) / 977;
+    }
+    // breathing alone does not need a new shadow map sixty times a second
+    renderer.shadowMap.needsUpdate = !quiet() || (ticks++ & 1) === 0;
+    renderer.info.reset();
+    if (composer) composer.render(dt);
+    else renderer.render(scene, camera);
+    stats.draws = renderer.info.render.calls;
+    stats.triangles = renderer.info.render.triangles;
+  }
+
+  // ---- public
+  Object.assign(view, {
+    reset,
+    play,
+    sync,
+    select,
+    hover,
+    drag,
+    drop,
+    pick,
+    screenOf,
+    setSeat(color) {
+      const side = sideOf(color);
+      if (side === viewSide) return;
+      release();
+      seatFrom = viewSide;
+      viewSide = side;
+      seatT = reducedMotion ? 1 : 0;
+      cam.calm();
+      cam.look.yaw = cam.look.pitch = cam.look.vy = cam.look.vp = 0;
+    },
+    setMode(next) {
+      mode = next === 'spectator' ? 'spectator' : 'fpp';
+      if (mode === 'spectator') for (const p of people) for (const m of Object.values(p.parts)) m.visible = true;
+    },
+    look(dx, dy) {
+      if (mode === 'spectator') {
+        orbit.yaw -= dx * 0.005;
+        orbit.pitch = clamp(orbit.pitch + dy * 0.004, 0.02, 1.1);
+        return;
+      }
+      cam.calm();
+      cam.drag(dx, dy);
+    },
+    releaseLook() {
+      const look = cam.look;
+      look.holding = false;
+      if (look.topTo > 0.8) look.topTo = 1; // close enough: settle straight above, and stay there
+      else if (look.topTo < 0.12) look.topTo = 0;
+    },
+    zoom(delta) {
+      if (mode === 'spectator') orbit.dist = clamp(orbit.dist * (1 + delta * 0.001), 1.1, 2.7);
+      else cam.look.zoom = clamp(cam.look.zoom * (1 + delta * 0.001), 0.55, 1);
+    },
+    marks(next) {
+      marks = next || {};
+      syncMarks();
+    },
+    clock({ w, b, running, phase }) {
+      toMove = running;
+      for (let i = 0; i < 2; i++) {
+        const f = faces[i];
+        const c = i === 0 ? nearColor : other(nearColor);
+        const ms = c === 'w' ? w : b;
+        // redraw only when the shown digits change
+        const shown = ms < 20000 ? Math.ceil(Math.max(0, ms) / 100) : Math.ceil(ms / 1000) * 10;
+        if (f.key === shown && f.running === (running === c) && f.colour === c) continue;
+        f.key = shown;
+        f.running = running === c;
+        f.colour = c;
+        drawLcd(f.g, 448, 256, clockText(ms), c === 'w' ? 'WHITE' : 'BLACK', f.running, ms <= 0);
+        f.tex.needsUpdate = true;
+      }
+      // the running player's button stands up; a press on its way holds the rocker
+      if (running && !pressPending) rockerAngle = running === nearColor ? -0.085 : 0.085;
+      else if (phase === 'setup') rockerAngle = 0;
+    },
+    thinking: (color, on) => idle.thinking(color, on),
+    lowTime: (color, on) => idle.low(color, on),
+    setPlace,
+    antic,
+    frame,
+    resize,
+    info: () => ({ tier: level, fps, dpr: renderer.getPixelRatio(), ...stats }),
+    dispose() {
+      canvas.removeEventListener('pointerdown', pointerDown);
+      for (const type of ['pointerup', 'pointercancel', 'blur']) removeEventListener(type, pointerUp);
+      composer?.dispose();
+      renderer.dispose();
+      scene.traverse((o) => {
+        o.geometry?.dispose();
+        for (const m of [o.material].flat().filter(Boolean)) {
+          for (const v of Object.values(m)) if (v?.isTexture) v.dispose();
+          m.dispose();
+        }
+      });
+    },
+  });
+
+  // for tools/view.html: measured reach, grip and camera
+  view.debug = {
+    holes, under, THREE, scene, camera, renderer, near, far, people, map, orbit, room, squareAt, cam,
+    lights: [key, rim, soft],
+    get men() { return men; },
+    get held() { return held; },
+    get composer() { return composer; },
+    get nearColor() { return nearColor; },
+    get viewSide() { return viewSide; },
+    setTier(t) { level = t; dprStep = 0; adapt = false; applyTier(); },
+    grips() {
+      const out = [];
+      for (const p of people) for (const [r, g] of p.mover.rig.pinches) out.push({ who: p === near ? 'near' : 'far', r: r / 1e4, errorMm: +(g.error * 1000).toFixed(2) });
+      return out;
+    },
+    /** Distance from the wanted wrist to the solved wrist, over every square. */
+    reach(person) {
+      const hand = person.mover;
+      const out = [];
+      for (let f = 0; f < 8; f++) {
+        for (let r = 0; r < 8; r++) {
+          const sq = 'abcdefgh'[f] + (r + 1);
+          const g = hand.grip(squareAt(sq).add(V(0, 0.06, 0)), 0.01);
+          hand.wrist.copy(g.wrist);
+          hand.quat.copy(g.quat);
+          const s = person.reach(hand);
+          person.applyLean(s, 0, hand.S === 'R' ? 1 : -1);
+          person.solve(hand, 0);
+          const wrist = worldPos(hand.rig.hand, V());
+          const stretch = hand.rig.fore.position.length() / hand.rig.restFore.length();
+          out.push({ sq, miss: +(wrist.distanceTo(g.wrist) * 1000).toFixed(1), lean: +s.toFixed(2), stretch: +stretch.toFixed(2) });
+          hand.wrist.copy(hand.restWrist);
+          hand.quat.copy(hand.restQuat);
+        }
+      }
+      return out;
+    },
+  };
+
+  // ---- warm up: every program, texture, pass and clip before the loading screen clears
+  applyTier();
+  const all = [];
+  scene.traverse((o) => {
+    if (o.isMesh && !o.visible) { all.push(o); o.visible = true; }
+    for (const m of [o.material].flat().filter(Boolean)) for (const v of Object.values(m)) if (v?.isTexture && v.image) renderer.initTexture(v);
+  });
+  const warm = ['wK', 'bK', 'wQ', 'bQ'].map((n) => { const m = parts[n].clone(); scene.add(m); return m; });
+  arrows.add(arrow('g1', 'f3'));
+  for (const p of people) {
+    for (const action of Object.values(p.actions)) {
+      action.play();
+      for (let t = 0; t < 8; t++) p.mixer.update(0.4);
+      action.stop();
+    }
+    p.base.reset().play();
+    p.update(1 / 60, 0);
+  }
+  await renderer.compileAsync(scene, camera);
+  camera.position.set(0, SEAT.eyeY, SEAT.eyeZ);
+  camera.lookAt(0, TOP, 0);
+  if (composer) composer.render(0.016);
+  else renderer.render(scene, camera);
+  for (const m of all) m.visible = false;
+  for (const m of warm) scene.remove(m);
+  arrows.clear();
+  onProgress(1);
+  return view;
+}
