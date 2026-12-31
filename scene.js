@@ -1853,7 +1853,8 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       if (!sq) sq = own = manUnder((m) => m.color === side);
       if (!sq) sq = manUnder((m) => m.color !== side) || flat;
     }
-    if (touch && !own && targets.length && !targets.includes(sq)) {
+    const onChosen = !!held && map.get(sq) === held.man;
+    if (touch && !own && !onChosen && targets.length && !targets.includes(sq)) {
       let near24 = 24;
       for (const t of targets) {
         const p = screenOf(t);
@@ -1863,7 +1864,10 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     }
     if (!sq) return null;
     const man = map.get(sq);
-    return man ? { kind: 'square', square: sq, piece: { type: man.type, color: man.color } } : { kind: 'square', square: sq };
+    const hit = man ? { kind: 'square', square: sq, piece: { type: man.type, color: man.color } } : { kind: 'square', square: sq };
+    // the chosen man can cover a square he may go to: the controls decide which was meant
+    if (onChosen && aim) hit.behind = { square: aim, at: screenOf(aim), from: screenOf(sq) };
+    return hit;
   }
 
   // ---- thinning the own arm over squares that matter

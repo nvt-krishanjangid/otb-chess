@@ -495,9 +495,16 @@ function finish(result) {
 // ---- looking back: only a look, the game, the clocks and the save go on
 
 const showPosition = (at) => view.show(at.board, at.captured, !!S.look);
-const lookLabel = (count) => (S.look.ply
-  ? `Move ${S.look.ply} of ${count}, ${S.look.lastMove.san}`
-  : `Start of the game, ${count} move${count > 1 ? 's' : ''} back`);
+function lookLabel(st) {
+  const count = st.history.length;
+  const where = S.look.ply
+    ? `Move ${S.look.ply} of ${count}, ${S.look.lastMove.san}`
+    : `Start of the game, ${count} move${count > 1 ? 's' : ''} back`;
+  // the press button is hidden while looking back, so a running clock of yours is said in words
+  const { running } = st.clock;
+  if (!mine(running)) return where;
+  return `${where}. ${S.mode === 'two' ? `${NAMES[running]}'s` : 'Your'} clock is running`;
+}
 
 // The table as it stood after `ply` half-moves; the last one is the live game again.
 function lookAt(ply) {
@@ -514,7 +521,7 @@ function lookAt(ply) {
   S.look = to === count ? null : { ply: to, ...positionAt(st.history, to) };
   showPosition(S.look ?? st);
   audio.contact({ kind: 'place', piece: 'p', soft: true });
-  say(S.look ? lookLabel(count) : `Back to the game, ${st.history.at(-1)} played last`);
+  say(S.look ? lookLabel(st) : `Back to the game, ${st.history.at(-1)} played last`);
   mark();
   refresh();
 }
@@ -525,6 +532,8 @@ function backToGame() {
 
 $('prev').onclick = () => { audio.unlock(); lookStep(-1); };
 $('next').onclick = () => { audio.unlock(); lookStep(1); };
+// a held Enter is one press: a button that goes dead hands focus on, and the repeats would step straight back
+$('browse').addEventListener('keydown', (event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); });
 $('live').onclick = () => { backToGame(); focusTable(); };
 
 // ---- selection, marks and moving
@@ -542,8 +551,9 @@ function mark() {
     ...controls.marks(st),
     last: st.lastMove ? {
       from: st.lastMove.from, to: st.lastMove.to,
-      // an arrow for the other player's move, once the clock is pressed
-      arrow: st.board.find((p) => p.square === st.lastMove.to)?.color !== S.viewSide && st.phase !== 'press',
+      // an arrow for the other player's move, once the clock is pressed; with two at this device the
+      // last move is always the other one's, whichever way the table is turned
+      arrow: (S.mode === 'two' || st.board.find((p) => p.square === st.lastMove.to)?.color !== S.viewSide) && st.phase !== 'press',
     } : null,
     check: st.check,
     cursor: S.showCursor ? S.cursor : null,
@@ -760,8 +770,8 @@ canvas.addEventListener('wheel', (event) => {
 canvas.addEventListener('webglcontextlost', (event) => {
   event.preventDefault();
   if (!S || S.over) return;
-  pause();
-  notice('The display was interrupted.', [['Resume', () => { notice(null); resume(); }, true]]);
+  if (S.online) notice('The display was interrupted.', [['Resume', () => notice(null), true]]);
+  else pause('The display was interrupted. ');
 });
 
 // ---- keyboard
@@ -802,6 +812,18 @@ const STEPS = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity };
 const browsable = (el) => el === canvas || el === document.body || !!el.closest?.('#result, #browse');
 
 document.addEventListener('keydown', (event) => {
+  // K pauses; K or Escape resumes
+  const key = event.key.toLowerCase();
+  if (S?.atTable && !event.ctrlKey && !event.metaKey && !event.altKey && $('menu').hidden
+    && (key === 'k' || (key === 'escape' && S.paused)) && !S.online && !S.over) {
+    if (!event.repeat) {
+      audio.unlock();
+      if (S.paused) resume();
+      else pause();
+    }
+    event.preventDefault();
+    return;
+  }
   if (S?.promotion && !event.ctrlKey && !event.metaKey && !event.altKey) {
     const key = event.key.toLowerCase();
     if (key === 'escape') cancelPromotion();
@@ -942,11 +964,16 @@ function updateHud(st) {
 
   const count = st.history.length;
   set($('browse'), 'hidden', !count);
+  // a focused button that goes dead or away passes the focus to its neighbour
+  const at = document.activeElement;
+  const stranded = (at === $('prev') && S.look?.ply === 0) ? $('next') : ((at === $('next') || at === $('live')) && !S.look) ? $('prev') : null;
   set($('prev'), 'disabled', S.look?.ply === 0);
   set($('next'), 'disabled', !S.look);
   set($('ply'), 'hidden', !S.look);
   set($('live'), 'hidden', !S.look);
-  if (S.look) text($('ply'), lookLabel(count));
+  if (S.look) text($('ply'), lookLabel(st));
+  stranded?.focus();
+  for (const id of ['pause', 'menu-pause']) set($(id), 'hidden', S.online || !live || !!S.paused);
 
   if (history !== st.history.length) {
     history = st.history.length;
@@ -968,7 +995,7 @@ function updateHud(st) {
   }
 
   // a draw offer is answered by the other person at this device, or by me online
-  const by = !S.over && st.offer;
+  const by = !S.over && !S.paused && st.offer;
   const answerer = by && S.mode !== 'bot' && mine(other(by)) ? other(by) : null;
   if (S.online && S.stage === 'reconnecting') notice('Opponent disconnected, reconnecting');
   else if (S.online && S.stage === 'absent') {
@@ -1053,7 +1080,6 @@ $('press').onclick = (event) => {
 
 function syncPrefControls() {
   $('opt-sound').checked = prefs.sound;
-  $('opt-turn').checked = prefs.turn;
   $('opt-spectator').checked = prefs.spectator;
   for (const box of document.querySelectorAll('[data-pref]')) box.checked = !!prefs[box.dataset.pref];
   audio.muted = !prefs.sound;
@@ -1061,11 +1087,6 @@ function syncPrefControls() {
 }
 
 $('opt-sound').onchange = (event) => { prefs.sound = event.target.checked; audio.muted = !prefs.sound; audio.unlock(); savePrefs(); };
-$('opt-turn').onchange = (event) => {
-  prefs.turn = event.target.checked;
-  savePrefs();
-  if (prefs.turn && S?.atTable) turnView(actor(state()) ?? S.viewSide);
-};
 $('opt-spectator').onchange = (event) => {
   prefs.spectator = event.target.checked;
   savePrefs();
@@ -1082,6 +1103,10 @@ for (const box of document.querySelectorAll('[data-pref]')) {
       else cancelAuto();
     }
     if (name === 'background') audio.unlock();
+    if (name === 'turn') {
+      syncRadios();
+      if (prefs.turn && S?.atTable) turnView(actor(state()) ?? S.viewSide);
+    }
     if (S) S.dirty = true;
   };
 }
@@ -1180,6 +1205,7 @@ function dispose() {
   view.marks({ selected: null, targets: [], last: null, check: null, cursor: null });
   S = null;
   history = -1;
+  document.body.classList.remove('paused');
   document.title = TITLE;
   closeMenu();
   notice(null);
@@ -1229,30 +1255,54 @@ function startLocal({ mode, seat, minutes, inc }) {
   refresh();
 }
 
-function pause() {
-  if (!S || S.online || S.paused) return;
+// Bot and two-player games only: online, one player may not stop the other's clock alone.
+function pause(why = '') {
+  if (!S?.atTable || S.online || S.paused || S.over) return;
+  closeMenu();
   backToGame();
   cancelAuto();
   cancelPromotion();
   apply(controls.reset());
   botReady?.then((engine) => engine.cancel());
   handle(S.game.pause(now()));
+  if (S.over) return; // the flag had already fallen
   S.paused = true;
   const st = state();
   view.sync(st.board, st.captured); // settles the hands, which calls off a slap in flight
   save();
+  mark();
   refresh();
+  audio.gameOver(true); // the room steps back, as it does when a game ends
+  document.body.classList.add('paused');
+  card('paused', {
+    title: 'Game paused',
+    body: `${why}Both clocks are stopped.`,
+    actions: [['Resume', resume, true], ['New game', () => { if (confirm('Leave this game? It will be lost.')) leave(); }]],
+  });
+  say('Game paused');
 }
 
 function resume() {
   if (!S?.paused) return;
+  backToGame();
   S.paused = false;
+  hideCard();
+  document.body.classList.remove('paused');
+  audio.gameOver(false);
   S.game.resume(now());
   driveBot();
+  // the bot's answer to a draw offer was called off with its thinking
+  const session = S;
+  if (S.mode === 'bot' && state().offer === S.seat) {
+    loadBot().then((engine) => { if (session === S && !S.paused) engine.offered(S.game, other(S.seat), (action) => act(other(S.seat), action)); });
+  }
   scheduleAuto();
   mark();
   refresh();
+  focusTable();
+  say('Game resumed');
 }
+$('pause').onclick = $('menu-pause').onclick = () => { audio.unlock(); pause(); };
 
 // writing storage waits for an idle moment, so it never lands inside a frame
 let saveQueued = false;
@@ -1418,7 +1468,7 @@ function lobby(status) {
   } else if (S.mode === 'host') {
     const link = S.link;
     card('host-waiting', {
-      title: 'Challenge a friend',
+      title: 'Invite your friend',
       body: 'Waiting for your opponent to open the link. Keep this page open.',
       link,
       note: IP_NOTICE,
@@ -1505,6 +1555,9 @@ function syncRadios() {
   $('field-side').hidden = prefs.opponent === 'two';
   $('field-place').hidden = prefs.opponent === 'link';
   $('ip-note').hidden = prefs.opponent !== 'link';
+  $('field-turn').hidden = prefs.opponent !== 'two';
+  text($('opponent-hint'), prefs.opponent === 'link' ? 'You get a link to send. Your friend opens it on their own device.'
+    : prefs.opponent === 'two' ? `You move for White and Black in this window. Play alone or with a friend next to you.${prefs.turn ? ' The view turns to whoever is to move.' : ''}` : '');
 }
 
 $('setup').addEventListener('change', (event) => {
@@ -1555,7 +1608,7 @@ $('new-game').onclick = leave;
 
 function invite(gameId, asked = false) {
   card(`join-${gameId}`, {
-    title: 'You have been challenged',
+    title: 'You have been invited',
     body: 'A game of chess is waiting for you.',
     note: IP_NOTICE,
     actions: [

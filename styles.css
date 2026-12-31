@@ -108,6 +108,9 @@ progress::-moz-progress-bar { background: var(--brass); }
 #status:empty { display: none; }
 #press { min-height: 56px; min-width: 200px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.5); }
 
+#pause { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 104px); right: var(--gap); background: var(--panel); }
+body.paused .vignette { background: rgb(10 6 3 / 0.38); }
+
 /* looking back: under the clocks, off the board */
 #browse { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 96px); left: var(--gap); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 #browse button { background: var(--panel); touch-action: manipulation; }

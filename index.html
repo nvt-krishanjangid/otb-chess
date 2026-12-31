@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#140e09">
-<meta name="description" content="Chess across a real table, with a clock to hit. Play a bot, a friend by link, or a second person.">
+<meta name="description" content="Chess across a real table, with a clock to hit. Play a bot, send a friend a link, or move both sides on one screen.">
 <title>Chess at the table</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="styles.css">
@@ -15,7 +15,7 @@
 </head>
 <body>
 <canvas id="table" tabindex="0" role="application"
-  aria-label="Chess table. Left and Right step through the moves, Home and End go to the first and the latest. Up, Down or Enter show the square cursor: the arrow keys then move it, Enter picks up and puts down a piece, Escape hides it. Space presses the clock, S slaps."
+  aria-label="Chess table. Left and Right step through the moves, Home and End go to the first and the latest. Up, Down or Enter show the square cursor: the arrow keys then move it, Enter picks up and puts down a piece, Escape hides it. Space presses the clock, S slaps. K pauses a game against the bot or at this device; K or Escape resumes it."
   aria-describedby="status"></canvas>
 <div class="vignette" aria-hidden="true"></div>
 
@@ -26,6 +26,7 @@
   </dl>
   <button type="button" id="menu-button" aria-expanded="false" aria-controls="menu">Menu</button>
   <button type="button" id="slap" aria-keyshortcuts="S" hidden>Slap</button>
+  <button type="button" id="pause" aria-keyshortcuts="K" hidden>Pause</button>
   <section id="menu" class="card" aria-label="Game menu" hidden>
     <h2>Moves</h2>
     <ol id="moves" tabindex="0" aria-label="Move list"></ol>
@@ -33,10 +34,11 @@
     <label class="switch"><input type="checkbox" data-pref="background" checked> Background sound</label>
     <label class="switch"><input type="checkbox" data-pref="antics" checked> Play-fighting</label>
     <label class="switch"><input type="checkbox" data-pref="autoPress"> Automatic clock press</label>
-    <label class="switch" id="row-turn"><input type="checkbox" id="opt-turn" checked> Turn the view to the player to move</label>
+    <label class="switch" id="row-turn"><input type="checkbox" id="opt-turn" data-pref="turn" checked> Turn the view to the player to move</label>
     <label class="switch"><input type="checkbox" id="opt-spectator"> Side view of the table</label>
     <p class="note">Left and Right arrows, or the arrow buttons, step back through the moves.</p>
     <p class="note">Drag up on the table or room to look from above, down to sit back. Side view is separate.</p>
+    <button type="button" id="menu-pause" aria-keyshortcuts="K" hidden>Pause game</button>
     <div class="row">
       <button type="button" id="offer">Offer draw</button>
       <button type="button" id="resign">Resign</button>
@@ -68,9 +70,11 @@
   <fieldset><legend>Opponent</legend>
     <div class="seg">
       <label><input type="radio" name="opponent" value="bot" checked><span>Bot<small>about 1300</small></span></label>
-      <label><input type="radio" name="opponent" value="link"><span>Challenge<small>by link</small></span></label>
-      <label><input type="radio" name="opponent" value="two"><span>Two players<small>here</small></span></label>
+      <label><input type="radio" name="opponent" value="link"><span>Friend online<small>send a link</small></span></label>
+      <label><input type="radio" name="opponent" value="two"><span>Both sides<small>same screen</small></span></label>
     </div>
+    <p class="note" id="opponent-hint" aria-live="polite"></p>
+    <label class="switch" id="field-turn"><input type="checkbox" data-pref="turn" checked> Turn the view to the player to move</label>
   </fieldset>
   <fieldset id="field-side"><legend>Your side</legend>
     <div class="seg">
