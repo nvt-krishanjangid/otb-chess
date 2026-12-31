@@ -370,6 +370,7 @@ class HandRig {
     this.rest = this.curl(REST_CURL.flatMap((c, i) => c.map((a) => a + (S === 'L' ? [3, -2, 2, -3][i] : 0))), [4, 8, 10]);
     this.press = this.curl([14, 16, 10, 18, 20, 12, 36, 42, 26, 42, 48, 30], [18, 14, 10]);
     this.open = this.curl([-5, -2, 0, -4, -2, 0, -3, 0, 0, 0, 2, 1], [-24, -10, -4]); // flat, thumb back: clear of the face
+    this.slap = this.together(this.curl([2, 6, 4, 2, 7, 5, 3, 8, 5, 4, 9, 5], [-10, -2, 4]));
     this.shake = this.curl([22, 18, 8, 28, 22, 10, 34, 26, 12, 38, 28, 14], [2, 4, 4]);
     this.pinches = new Map();
     this.clasps = new Map();
@@ -382,6 +383,18 @@ class HandRig {
       const angle = i < 3 ? thumb[i] : curls[i - 3];
       return q.clone().multiply(Q().setFromAxisAngle(this.flex[i], rad(angle)));
     });
+  }
+
+  /** The same pose with the other fingers drawn in beside the middle one. */
+  together(pose) {
+    const along = (i) => worldPos(this.fingers[i + 2], V()).sub(worldPos(this.fingers[i], V())).normalize();
+    const middle = along(6);
+    for (const i of [3, 9, 12]) {
+      const frame = worldQuat(this.fingers[i].parent, Q());
+      const turn = Q().slerp(Q().setFromUnitVectors(along(i), middle), 0.85);
+      pose[i].premultiply(frame.clone().invert().multiply(turn).multiply(frame));
+    }
+    return pose;
   }
 
   apply(pose) {
@@ -789,8 +802,8 @@ export class Person {
       return sol;
     };
     let sol = at(0.4);
-    if (hand.queue[0]?.strike) { // a swinging arm: elbow out and a little up, well clear of the men
-      pole.copy(this.right).multiplyScalar(out).setY(1.1);
+    if (hand.queue[0]?.strike) { // a swinging arm: elbow low and outside, so the forearm comes up into the blow
+      pole.copy(V().fromArray(sol.elbow).sub(S)).normalize().lerp(V().copy(this.right).multiplyScalar(out).addScaledVector(this.fwd, -0.2).setY(-0.9).normalize(), smooth(0.02, 0.18, hand.wrist.distanceTo(hand.restWrist)));
       sol = solveArm(S.toArray(), target.toArray(), rig.a * stretch, rig.b * stretch, pole.toArray());
     } else if (Math.abs(sol.off) > rad(6) && weightClip < 0.5) {
       // swinging the elbow out turns the forearm inward
@@ -812,6 +825,13 @@ export class Person {
     const elbow = V().fromArray(sol.elbow), wrist = V().fromArray(sol.wrist);
     aim(rig.upper, rig.fore, elbow);
     aim(rig.fore, rig.hand, wrist);
+    if (hand.queue[0]?.strike && hand.align > 0) { // a swung hand carries on from its forearm, wrist all but straight
+      const along = V().copy(wrist).sub(elbow).normalize();
+      along.y += 0.42; // cocked back a little, as an open hand is
+      along.normalize();
+      const palm = rig.nLocal.clone().applyQuaternion(want).projectOnPlane(along).normalize();
+      want.slerp(rig.orient(rig.fLocal, rig.nLocal, along, palm, Q()), hand.align);
+    }
     // share the wrist roll with the forearm so the skin does not twist like a wrapper
     const axis = worldPos(rig.hand, V()).sub(worldPos(rig.fore, V())).normalize();
     const natural = worldQuat(rig.fore, Q()).multiply(hand.restHandQ);
@@ -1406,57 +1426,70 @@ export function retreat(hand, ms) {
     at.y = Math.max(at.y, 1.04);
     return { wrist: at, quat: hand.restQuat, pose: rig.rest };
   };
-  hand.push({ dur: ms / 2, strike: true, solid: true, lunge: 0, hand: (u, h, from) => h.toward(u, from, clear()) });
-  hand.push({ dur: ms / 2, strike: true, solid: true, lunge: 0, hand: (u, h, from) => h.toward(u, from, { ...h.home(), arc: 0.05 }) });
+  const back = (to, part) => hand.push({ dur: ms / 2, strike: true, solid: true, home: true, lunge: 0, hand: (u, h, from) => {
+    h.toward(u, from, to(h));
+    h.align = Math.min(h.align, 1 - part - u / 2);
+  } });
+  back(clear, 0);
+  back((h) => ({ ...h.home(), arc: 0.05 }), 0.5);
 }
 
 /**
- * An open-handed slap across the table: out to the side 140 ms, swing 110, follow 120, home 300.
- * `target()` says, every frame, where the palm ends up and which way the struck surface faces.
+ * An open-handed slap across the table: draw back 200 ms, swing 190, carry through 190, home 320.
+ * `target()` says, every frame, where the palm lands. `screen(x, y, far)`, given for the one who sees
+ * through the striker's eyes, places a point in their picture, `x` toward the swinging side.
+ * solve() lays the fingers along the forearm while `hand.align` is up.
  */
-export function playSlap(hand, target, hit, { short = false, lunge = 1 } = {}) {
+export function playSlap(hand, target, hit, { short = false, lunge = 1, screen } = {}) {
   const { person, rig } = hand;
-  const side = person.right.clone().multiplyScalar(hand.S === 'R' ? 1 : -1);
-  const palm = rig.fLocal.clone().multiplyScalar(0.07).addScaledVector(rig.nLocal, 0.016);
-  const goal = () => {
-    const { point, normal } = target();
-    const fingers = person.fwd.clone().setY(0.9);
-    fingers.addScaledVector(normal, -fingers.dot(normal)).normalize();
-    const quat = rig.orient(rig.fLocal, rig.nLocal, fingers, normal.clone().negate(), Q());
-    return { wrist: point.clone().sub(palm.clone().applyQuaternion(quat)), quat, pose: rig.open };
+  const side = person.right.clone().multiplyScalar(hand.S === 'R' ? 1 : -1), fwd = person.fwd;
+  const k = short ? 0.6 : 1;
+  const facing = side.clone().negate().addScaledVector(fwd, 0.9).normalize(); // the palm leads the sweep
+  const turned = rig.orient(rig.fLocal, rig.nLocal, fwd.clone().setY(0.7).normalize(), facing, Q());
+  const from3 = (shoulder, s, f, up) => shoulder.addScaledVector(side, s).addScaledVector(fwd, f).addScaledVector(UP, up);
+  const shoulder = () => worldPos(rig.upper, V());
+  const wound = () => (screen ? screen(0.6, -0.3, 0.46) : from3(shoulder(), 0.2 * k, 0.2, -0.02));
+  const contact = () => {
+    const { point } = target();
+    const along = point.clone().sub(from3(shoulder(), 0.08, 0.2, -0.08)).normalize();
+    along.y += 0.42; // as solve() cocks the hand
+    along.normalize();
+    return point.clone().addScaledVector(along, -0.075).addScaledVector(facing, -0.016);
   };
-  const wound = () => {
-    const wrist = worldPos(rig.upper, V()).addScaledVector(side, 0.27).addScaledVector(person.fwd, 0.14);
-    wrist.y += 0.05;
-    const fingers = person.fwd.clone().multiplyScalar(0.45).setY(0.9).normalize();
-    const facing = person.fwd.clone().addScaledVector(side, -0.55).normalize();
-    return { wrist, quat: rig.orient(rig.fLocal, rig.nLocal, fingers, facing, Q()), pose: rig.open };
-  };
+  const bend = (a, c, b, e, out) => out.copy(a).multiplyScalar((1 - e) ** 2).addScaledVector(c, 2 * e * (1 - e)).addScaledVector(b, e * e);
   const seg = (dur, move, extra) => hand.push({ dur, strike: true, solid: true, lunge, hand: move, ...extra });
   // the free hand goes to the table beside the board and takes the weight
   const free = person.other;
-  const prop = free.restWrist.clone().addScaledVector(person.fwd, 0.09);
+  const prop = free.restWrist.clone().addScaledVector(fwd, 0.09);
   prop.x = -side.x * 0.33;
   const lean = (dur, to) => free.push({ dur, prop: true, hand: (u, h, from) => h.toward(u, from, { ...to(h), arc: 0.04 }) });
   if (lunge === 1) {
-    lean(160, (h) => ({ wrist: prop, quat: h.restQuat, pose: h.rig.rest }));
-    free.push({ dur: 210, prop: true });
-    lean(300, (h) => h.home());
+    lean(200, (h) => ({ wrist: prop, quat: h.restQuat, pose: h.rig.rest }));
+    free.push({ dur: 380, prop: true });
+    lean(320, (h) => h.home());
   }
-  seg(140, (u, h, from) => h.toward(u, from, wound()));
-  seg(110, (u, h, from) => {
-    h.toward(u, from, goal());
-    h.wrist.addScaledVector(side, (short ? 0.04 : 0.11) * Math.sin(Math.PI * minJerk(u))); // round from the side, not straight in
+  hand.align = 0;
+  seg(200, (u, h, from) => {
+    h.toward(u, from, { wrist: wound(), quat: turned, pose: rig.slap, arc: 0.03 });
+    h.align = minJerk(u);
+  });
+  // out and round, gathering speed, so it crosses the cheek sideways and at its fastest
+  seg(190, (u, h, from) => {
+    const to = contact();
+    bend(from.wrist, to.clone().addScaledVector(side, 0.15 * k), to, u * u, h.wrist);
+    h.quat.copy(turned);
+    h.align = 1;
   }, { hit });
   let off = null;
-  seg(120, (u, h, from) => {
-    // glances off: down and back toward the one who swung, never through the face, which is turning
-    const g = (off ??= goal());
-    const wrist = g.wrist.clone().addScaledVector(side, 0.07).addScaledVector(person.fwd, -0.13);
-    wrist.y -= 0.03;
-    h.toward(u, from, { ...g, wrist });
+  seg(190, (u, h, from) => {
+    // on past the face and down, on the near side of it: the head is turning away
+    off ??= screen ? screen(-0.35, -0.3, 0.46) : from3(from.wrist.clone(), -0.2 * k, -0.08, -0.1);
+    bend(from.wrist, from3(from.wrist.clone(), -0.15 * k, 0, 0), off, 1 - (1 - u) ** 2, h.wrist);
   });
-  retreat(hand, 300);
+  seg(320, (u, h, from) => {
+    h.toward(u, from, { ...h.home(), arc: 0.05 });
+    h.align = 1 - minJerk(u);
+  }, { home: true, lunge: 0 });
 }
 
 export { worldPos };

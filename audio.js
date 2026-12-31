@@ -528,13 +528,13 @@ export function createAudio({ context, samples: manifest = SAMPLES, places = PLA
       else startLoops(0);
     },
     get scape() { return { place: scene?.id, level: bed?.gain.value }; },
-    contact({ kind, piece, position, fast, voice } = {}) {
+    contact({ kind, piece, position, fast, voice, soft } = {}) {
       // distant knocks belong to the hall's side tables (milestone 3): never play one full size
       if (kind === 'distant') return;
       const type = String(piece?.type ?? piece ?? 'p').toLowerCase();
       const pan = Math.max(-0.6, Math.min(0.6, (position?.x ?? 0) * 1.2));
       const { rate, gain: varied } = vary();
-      const gain = varied * (fast ? 1.15 : 1); // blitz hands put pieces down harder
+      const gain = varied * (soft ? 0.4 : fast ? 1.15 : 1); // blitz hands put pieces down harder
       if (kind === 'slap' || kind === 'punch') {
         play('slap', { rate, gain, pan });
         if (recorded[`oh-${voice}`]?.length) play(`oh-${voice}`, { delay: 0.13, pan });

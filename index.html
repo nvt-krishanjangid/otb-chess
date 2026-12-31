@@ -15,7 +15,7 @@
 </head>
 <body>
 <canvas id="table" tabindex="0" role="application"
-  aria-label="Chess table. Arrow keys move the cursor, Enter picks up and puts down a piece, Escape cancels, Space presses the clock, S slaps."
+  aria-label="Chess table. Left and Right step through the moves, Home and End go to the first and the latest. Up, Down or Enter show the square cursor: the arrow keys then move it, Enter picks up and puts down a piece, Escape hides it. Space presses the clock, S slaps."
   aria-describedby="status"></canvas>
 <div class="vignette" aria-hidden="true"></div>
 
@@ -35,12 +35,21 @@
     <label class="switch"><input type="checkbox" data-pref="autoPress"> Automatic clock press</label>
     <label class="switch" id="row-turn"><input type="checkbox" id="opt-turn" checked> Turn the view to the player to move</label>
     <label class="switch"><input type="checkbox" id="opt-spectator"> Side view of the table</label>
+    <p class="note">Left and Right arrows, or the arrow buttons, step back through the moves.</p>
     <p class="note">Drag up on the table or room to look from above, down to sit back. Side view is separate.</p>
     <div class="row">
       <button type="button" id="offer">Offer draw</button>
       <button type="button" id="resign">Resign</button>
     </div>
   </section>
+  <div id="browse" role="group" aria-label="Move history" hidden>
+    <div class="row">
+      <button type="button" id="prev" aria-label="Previous move" aria-keyshortcuts="ArrowLeft">&lsaquo;</button>
+      <button type="button" id="next" aria-label="Next move" aria-keyshortcuts="ArrowRight">&rsaquo;</button>
+    </div>
+    <p id="ply" hidden></p>
+    <button type="button" id="live" hidden>Back to game</button>
+  </div>
   <div id="notice" class="card" role="group" aria-labelledby="notice-text" hidden>
     <p id="notice-text"></p>
     <div class="row"></div>

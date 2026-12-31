@@ -108,6 +108,16 @@ progress::-moz-progress-bar { background: var(--brass); }
 #status:empty { display: none; }
 #press { min-height: 56px; min-width: 200px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.5); }
 
+/* looking back: under the clocks, off the board */
+#browse { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 96px); left: var(--gap); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+#browse button { background: var(--panel); touch-action: manipulation; }
+#prev, #next { width: 48px; font-size: 1.5rem; }
+#ply { padding: 3px 8px; font-size: 0.85rem; background: var(--panel); border: 1px solid var(--edge); border-radius: 4px; font-variant-numeric: tabular-nums; }
+
+/* a forgotten press: hard to miss, without nagging */
+#press.nudge { box-shadow: 0 0 0 4px var(--ivory), 0 0 0 6px rgb(201 164 92 / 0.45); animation: nudge 1.4s ease-in-out infinite alternate; }
+@keyframes nudge { to { box-shadow: 0 0 0 4px var(--ivory), 0 0 0 12px rgb(201 164 92 / 0.3); } }
+
 /* a column starting on the promotion square, Queen under the pointer */
 #promotion { position: fixed; z-index: 4; display: flex; flex-direction: column; padding: 3px; gap: 2px; }
 #promotion.upward { flex-direction: column-reverse; }
@@ -136,5 +146,5 @@ dialog[open] { display: flex; flex-direction: column; gap: 12px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; }
+  * { transition: none !important; animation: none !important; }
 }

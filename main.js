@@ -3,6 +3,7 @@
 import { createAntics } from './antics.js';
 import { createAudio } from './audio.js';
 import { DEFAULT_PEOPLE, DEFAULT_PLACE, PEOPLE, PLACES } from './catalog.js';
+import { positionAt } from './history.js';
 import { createGame } from './game.js';
 import { createControls, destinations } from './input.js';
 import { idFrom } from './net.js';
@@ -43,7 +44,7 @@ function write(storage, key, value) {
   } catch { /* private mode or full: the game still plays */ }
 }
 
-const prefs = { opponent: 'bot', side: 'w', minutes: '5', inc: '0', sound: true, autoPress: false, turn: true, spectator: false, place: DEFAULT_PLACE, antics: true, background: true, ...read('localStorage', PREFS) };
+const prefs = { opponent: 'bot', side: 'w', minutes: '5', inc: '0', sound: true, autoPress: true, turn: true, spectator: false, place: DEFAULT_PLACE, antics: true, background: true, ...read('localStorage', PREFS) };
 const savePrefs = () => write('localStorage', PREFS, prefs);
 const linked = idFrom(location.hash);
 const lobbySave = read('sessionStorage', LOBBY);
@@ -151,7 +152,7 @@ function onContact(hit) {
   if (hit.kind === 'topple' && S?.mated) return audio.mate();
   const x = hit.position?.x ?? 0;
   const struck = hit.kind === 'slap' || hit.kind === 'punch'; // hit.side is the striker
-  if (struck && !(S?.atTable && !S.over && !S.paused && !document.hidden)) return;
+  if (struck && !(S?.atTable && !S.over && !S.paused && !S.look && !document.hidden)) return;
   if (struck) say(`${playerName(hit.side)} landed a ${hit.kind}`);
   const voice = struck ? personOf(other(hit.side))?.file : undefined;
   audio.contact({ ...hit, voice, fast: S?.fast, position: { x: S?.viewSide === 'b' ? -x : x } });
@@ -269,7 +270,7 @@ const personOf = (side) => PEOPLE.find((person) => person.id === (side === nearS
 function anticCtx(side) {
   const st = state();
   return {
-    live: !S.over && !S.paused && !!actor(st),
+    live: !S.over && !S.paused && !S.look && !!actor(st),
     held: S.busy[side] > 0 || (actor(st) === side && !!(controls.selected || S.promotion)),
     pressing: S.auto?.side === side,
     on: prefs.antics,
@@ -313,6 +314,9 @@ function refresh() {
   S.snap = state();
   S.at = now();
   S.dirty = true;
+  // since when a move has waited for its clock press
+  const unpressed = S.snap.phase === 'press' ? S.snap.history.length : null;
+  if (unpressed !== S.unpressed) Object.assign(S, { unpressed, unpressedAt: S.at });
 }
 const boardKey = (st) => st.board.map((p) => p.square + p.color + p.type).join();
 const actor = (st) => (st.phase === 'think' || st.phase === 'press' ? st.clock.running ?? st.side : null);
@@ -381,6 +385,13 @@ function scheduleAuto(touchDown) {
 function handle(events = []) {
   const session = S;
   if (!session || !events.length) return;
+  // the live board first, as it was before anything that just happened on it
+  if (session.look && events.some((e) => e.type === 'move' || e.type === 'over' || e.type === 'offer')) {
+    const st = state();
+    const moved = events.filter((e) => e.type === 'move').length;
+    session.look = null;
+    showPosition(moved ? positionAt(st.history, st.history.length - moved) : st);
+  }
   for (const event of events) {
     if (session !== S) return;
     if (event.type === 'status') { onStatus(); continue; }
@@ -457,6 +468,7 @@ function finish(result) {
   cancelAuto();
   if (closePromotion()) view.drop();
   closeMenu();
+  S.showCursor = false; // Left and Right look back through the finished game
   apply(controls.reset());
   S.over = result;
   audio.gameOver(true);
@@ -480,15 +492,59 @@ function finish(result) {
   }, reducedMotion ? 300 : 1800);
 }
 
+// ---- looking back: only a look, the game, the clocks and the save go on
+
+const showPosition = (at) => view.show(at.board, at.captured, !!S.look);
+const lookLabel = (count) => (S.look.ply
+  ? `Move ${S.look.ply} of ${count}, ${S.look.lastMove.san}`
+  : `Start of the game, ${count} move${count > 1 ? 's' : ''} back`);
+
+// The table as it stood after `ply` half-moves; the last one is the live game again.
+function lookAt(ply) {
+  const st = state();
+  const count = st.history.length;
+  const to = Math.max(0, Math.min(count, ply));
+  if (to === (S.look?.ply ?? count)) return;
+  if (!S.look) {
+    cancelPromotion();
+    apply(controls.reset());
+    setHover(null);
+    S.showCursor = false;
+  }
+  S.look = to === count ? null : { ply: to, ...positionAt(st.history, to) };
+  showPosition(S.look ?? st);
+  audio.contact({ kind: 'place', piece: 'p', soft: true });
+  say(S.look ? lookLabel(count) : `Back to the game, ${st.history.at(-1)} played last`);
+  mark();
+  refresh();
+}
+const lookStep = (by) => lookAt((S.look?.ply ?? state().history.length) + by);
+function backToGame() {
+  if (S?.look) lookAt(Infinity);
+}
+
+$('prev').onclick = () => { audio.unlock(); lookStep(-1); };
+$('next').onclick = () => { audio.unlock(); lookStep(1); };
+$('live').onclick = () => { backToGame(); focusTable(); };
+
 // ---- selection, marks and moving
 
 function mark() {
   if (!S?.atTable) return;
   S.dirty = true;
+  if (S.look) {
+    const { lastMove, check } = S.look;
+    view.marks({ selected: null, targets: [], cursor: null, check, last: lastMove && { from: lastMove.from, to: lastMove.to, arrow: true } });
+    return;
+  }
   const st = state();
   view.marks({
     ...controls.marks(st),
-    last: st.lastMove ? { from: st.lastMove.from, to: st.lastMove.to } : null,
+    last: st.lastMove ? {
+      from: st.lastMove.from, to: st.lastMove.to,
+      // an arrow for the other player's move, once the clock is pressed
+      arrow: st.board.find((p) => p.square === st.lastMove.to)?.color !== S.viewSide && st.phase !== 'press',
+    } : null,
     check: st.check,
     cursor: S.showCursor ? S.cursor : null,
   });
@@ -586,6 +642,7 @@ document.addEventListener('pointerdown', (event) => {
 }, true);
 
 function pressClock(time) {
+  if (S.look) return;
   const st = state();
   const side = myActor(st);
   if (side && st.phase === 'press') act(side, { type: 'press' }, time);
@@ -612,7 +669,7 @@ function setHover(square) {
 // Once a frame, with the latest pointer position only.
 function pointerFrame() {
   if (controls.dragging) view.drag(controls.dragging, last.x, last.y);
-  if (!hover.pending) return;
+  if (!hover.pending || S.look) return;
   hover.pending = false;
   const st = S.snap;
   const side = st && moverOf(st);
@@ -636,6 +693,8 @@ canvas.addEventListener('pointerdown', (event) => {
   audio.unlock();
   if (!view || event.button === 1) return;
   if (!$('menu').hidden) { closeMenu(); return; }
+  // touching the board ends a look back, and does nothing more
+  if (S?.look && view.pick(event.clientX, event.clientY, { touch: event.pointerType === 'touch', targets: [] })) return backToGame();
   canvas.setPointerCapture(event.pointerId);
   pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
   if (pointers.size === 2) {
@@ -648,6 +707,7 @@ canvas.addEventListener('pointerdown', (event) => {
   hover.square = null;
   const ctx = table();
   const input = inputOf(event, chosenTargets(ctx.st));
+  if (event.button === 0) tellWaiting(input.hit?.square);
   apply(controls.down(input, ctx), input, event.timeStamp);
   if (S?.promotion) event.preventDefault(); // or the browser moves focus off the picker
 });
@@ -726,9 +786,9 @@ function moveCursor(dx, dy) {
 
 // Enter is a click on the cursor square
 function chooseAtCursor(time) {
-  const ctx = turn();
-  if (!ctx.side) return;
   if (!S.showCursor) return moveCursor(0, 0);
+  const ctx = turn();
+  if (!ctx.side) return tellWaiting(S.cursor);
   const input = { x: 0, y: 0, button: 0, buttons: 1, hit: { kind: 'square', square: S.cursor } };
   apply(controls.down(input, ctx), null, time);
   apply(controls.up(input, ctx), null, time);
@@ -737,6 +797,9 @@ function chooseAtCursor(time) {
 }
 
 const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+const STEPS = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity };
+// where those keys look back: the board, and the buttons that have no use for them
+const browsable = (el) => el === canvas || el === document.body || !!el.closest?.('#result, #browse');
 
 document.addEventListener('keydown', (event) => {
   if (S?.promotion && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -752,12 +815,21 @@ document.addEventListener('keydown', (event) => {
     $('menu-button').focus();
     return;
   }
+  if (!S?.atTable || event.ctrlKey || event.metaKey || event.altKey) return;
+  // Left and Right move the square cursor only while it shows
+  if (event.key in STEPS && !(S.showCursor && ARROWS[event.key]) && browsable(event.target)) {
+    if (!pointers.size) lookStep(STEPS[event.key]); // not while a piece is held
+    event.preventDefault();
+    return;
+  }
   // buttons, fields and dialogs keep their own keys
-  if (!S?.atTable || (event.target !== canvas && event.target !== document.body)) return;
-  if (event.ctrlKey || event.metaKey || event.altKey) return;
-  if (ARROWS[event.key]) moveCursor(...ARROWS[event.key]);
-  else if (event.key === 'Enter') { audio.unlock(); if (!event.repeat) chooseAtCursor(event.timeStamp); }
-  else if (event.key === 'Escape') apply(controls.reset(true));
+  if (event.target !== canvas && event.target !== document.body) return;
+  if (ARROWS[event.key]) { backToGame(); moveCursor(...ARROWS[event.key]); }
+  else if (event.key === 'Enter') { audio.unlock(); backToGame(); if (!event.repeat) chooseAtCursor(event.timeStamp); }
+  else if (event.key === 'Escape') {
+    if (S.look) backToGame();
+    else { S.showCursor = false; apply(controls.reset(true)); }
+  }
   else if (event.key === ' ') { audio.unlock(); if (!event.repeat) pressClock(event.timeStamp); }
   else if (event.key.toLowerCase() === 's') { audio.unlock(); if (!event.repeat) myStrike(); }
   else return;
@@ -800,8 +872,17 @@ function clocks(time) {
   S.second = second;
 }
 
+const waitingText = (st) => `Opponent played ${st.history.at(-1)}. Waiting for them to press the clock`;
+// online, a piece reached for while the other side still has to press: say why nothing happens
+function tellWaiting(square) {
+  if (!S?.online || !S.atTable) return;
+  const st = state();
+  if (st.phase === 'press' && !mine(actor(st)) && pieceAt(st, square)?.color === S.seat) flash(waitingText(st));
+}
+
 function statusLine(st) {
   if (S.flash && S.flash.until > now()) return S.flash.message;
+  if (S.look) return 'Looking back. Tap the board to return';
   if (st.phase === 'over') return ''; // the result card says it
   if (st.phase === 'ruling') return 'Waiting for the ruling';
   if (!connected()) {
@@ -814,14 +895,19 @@ function statusLine(st) {
   const check = st.check && st.phase === 'think' ? 'Check. ' : '';
   const san = st.history.at(-1);
   const opponent = S.mode === 'bot' ? 'Bot' : 'Opponent';
-  if (side && st.phase === 'press') return S.auto ? 'Hitting the clock' : `${who}${st.claimable ? 'Claim the draw or press your clock' : 'Press your clock'}`;
+  if (side && st.phase === 'press') {
+    if (S.auto) return 'Hitting the clock';
+    if (st.claimable) return `${who}Claim the draw or press your clock`;
+    return `${who}Press your clock${now() - S.unpressedAt > 3000 ? ': Space, or click the clock. Automatic press is in the menu' : ''}`;
+  }
   if (side && controls.selected) return `${check}${who}Tap a square`;
   // what the other player just did stays in words until you pick something up
   if (side && san) {
     return S.mode === 'two' ? `${check}${NAMES[other(side)]} played ${san}. ${NAMES[side]} to move` : `${check}${opponent} played ${san}. Your move`;
   }
   if (side) return `${who}Tap a piece`;
-  if (st.phase === 'press' && san && S.mode !== 'two') return `${opponent} played ${san}`;
+  // after a moment, so that an automatic press never flashes it
+  if (st.phase === 'press' && san && S.mode !== 'two') return S.online && now() - S.unpressedAt > 1500 ? waitingText(st) : `${opponent} played ${san}`;
   if (st.phase === 'think' || st.phase === 'press') return `${check}${S.mode === 'bot' ? 'The bot is thinking' : 'Your opponent’s turn'}`;
   return '';
 }
@@ -836,7 +922,8 @@ function updateHud(st) {
   // an old "Check" must not linger in the live region once the king is safe
   if (!st.check && $('shout').textContent.startsWith('Check') && !S.over) text($('shout'), '');
   const side = myActor(st);
-  set($('press'), 'hidden', !(side && st.phase === 'press' && !S.auto));
+  set($('press'), 'hidden', !(side && st.phase === 'press' && !S.auto && !S.look));
+  $('press').classList.toggle('nudge', now() - S.unpressedAt > 3000);
   set($('claim'), 'hidden', !(side && st.claimable));
   const live = !S.over && st.phase !== 'over';
   set($('offer'), 'disabled', !live || !side || !!st.offer);
@@ -852,6 +939,14 @@ function updateHud(st) {
     if (waiting) view.thinking(waiting, true);
     S.thinking = waiting;
   }
+
+  const count = st.history.length;
+  set($('browse'), 'hidden', !count);
+  set($('prev'), 'disabled', S.look?.ply === 0);
+  set($('next'), 'disabled', !S.look);
+  set($('ply'), 'hidden', !S.look);
+  set($('live'), 'hidden', !S.look);
+  if (S.look) text($('ply'), lookLabel(count));
 
   if (history !== st.history.length) {
     history = st.history.length;
@@ -1096,7 +1191,7 @@ function open(session) {
   dispose();
   const seat = session.seat ?? 'w';
   S = {
-    viewSide: seat, cursor: seat === 'w' ? 'e2' : 'e7', auto: null,
+    viewSide: seat, cursor: seat === 'w' ? 'e2' : 'e7', auto: null, look: null,
     place: placeShown ?? DEFAULT_PLACE, people: DEFAULT_PEOPLE,
     busy: { w: 0, b: 0 }, antics: createAntics({ now, random: Math.random }),
     ...session,
@@ -1110,6 +1205,7 @@ function showTable() {
   $('hud').hidden = false;
   document.title = TITLE;
   S.atTable = true;
+  S.look = null;
   audio.gameOver(false);
   const st = state();
   S.shown = boardKey(st);
@@ -1135,6 +1231,7 @@ function startLocal({ mode, seat, minutes, inc }) {
 
 function pause() {
   if (!S || S.online || S.paused) return;
+  backToGame();
   cancelAuto();
   cancelPromotion();
   apply(controls.reset());
@@ -1374,6 +1471,7 @@ function onStatus() {
     if (boardKey(st) !== S.shown) {
       cancelPromotion();
       apply(controls.reset(true));
+      S.look = null;
       S.shown = boardKey(st);
       view.sync(st.board, st.captured);
     }

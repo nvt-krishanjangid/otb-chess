@@ -892,15 +892,8 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     return rowSpot(other(color), 15 - n);
   }
 
-  function reset({ board, human = 'w', captured }) {
-    const rematch = men.length > 0 && board.length === 32 && !captured?.w?.length && !captured?.b?.length
-      && (human || 'w') === nearColor && board.every((p) => p.square[1] === '1' || p.square[1] === '2' || p.square[1] === '7' || p.square[1] === '8');
-    const greeting = people.map((p) => p.hands.R).filter((h) => h.queue[0]?.shake);
-    settle();
-    nearColor = human || 'w';
-    twoPlayers = !human;
-    const old = rematch ? men.filter((m) => !m.extra) : [];
-    for (const m of [...men]) if (!old.includes(m)) removeMan(m);
+  /** Stands the men as `board` and `captured` say, reusing those of `old`; the rest of `old` leaves the table. */
+  function layOut(board, captured, old, hop) {
     map.clear();
     const take = (type, color, spare) => {
       const i = old.findIndex((m) => m.color === color && m.type === type && m.spare === spare);
@@ -911,12 +904,18 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       man.hidden = man.aside = false;
       man.tilt.set(0, 0, 0);
       // a man already on its square must not hop: nobody is touching it
-      if (rematch && man.pos.distanceToSquared(man.home) > 1e-7) glide(man, 420 + Math.random() * 380, 0.09);
+      if (hop && man.pos.distanceToSquared(man.home) > 1e-7) glide(man, 420 + Math.random() * 380, 0.09);
       else man.pos.copy(man.home);
     };
     const table = arrange(board, captured);
+    // a man already standing where one is wanted stays that man
+    const kept = new Map();
     for (const { square: sq, type, color } of board) {
-      const man = take(type, color, false);
+      const i = old.findIndex((m) => m.square === sq && m.type === type && m.color === color);
+      if (i >= 0) kept.set(sq, old.splice(i, 1)[0]);
+    }
+    for (const { square: sq, type, color } of board) {
+      const man = kept.get(sq) ?? take(type, color, false);
       man.square = sq;
       onSquare(man, sq);
       map.set(sq, man);
@@ -950,6 +949,33 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       }
     }
     for (const m of old) removeMan(m);
+  }
+
+  let lookingBack = false;
+  /** A position being looked at, or the live one again: only the men move. Camera, seat and people stay. */
+  function show(board, captured, past) {
+    lookingBack = past;
+    for (const p of people) {
+      stopStrike(p);
+      if (men.some((m) => m.owner === p.mover)) abortHand(p.mover, 1); // a man in the air is put down first
+    }
+    held = null;
+    glides = [];
+    layOut(board, captured, [...men], false);
+    syncMarks();
+  }
+
+  function reset({ board, human = 'w', captured }) {
+    lookingBack = false;
+    const rematch = men.length > 0 && board.length === 32 && !captured?.w?.length && !captured?.b?.length
+      && (human || 'w') === nearColor && board.every((p) => p.square[1] === '1' || p.square[1] === '2' || p.square[1] === '7' || p.square[1] === '8');
+    const greeting = people.map((p) => p.hands.R).filter((h) => h.queue[0]?.shake);
+    settle();
+    nearColor = human || 'w';
+    twoPlayers = !human;
+    const old = rematch ? men.filter((m) => !m.extra) : [];
+    for (const m of [...men]) if (!old.includes(m)) removeMan(m);
+    layOut(board, captured, old, rematch);
     for (const p of people) {
       p.mood.lean = p.mood.head = 0;
       p.lookAt.set(0, TOP, 0);
@@ -1203,7 +1229,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   /** The strike is over, landed or not: out of the way within `ms`. */
   function stopStrike(p, ms = 150) {
     const seg = p.mover.queue[0];
-    if (!seg?.strike || !seg.lunge) return; // already on its way home
+    if (!seg?.strike || seg.home) return; // already on its way home
     p.mover.abort();
     retreat(p.mover, ms);
     opposite(p).brace = 0;
@@ -1219,14 +1245,23 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     const first = mode === 'fpp' && to === viewer() && cam.look.top < 0.5;
     const own = mode === 'fpp' && p === viewer() && cam.look.top < 0.5;
     const eye = V(), shoulder = V();
+    // as far as the striker's shoulder gets once leant in
+    const leant = worldPos(p.mover.rig.upper, V()).addScaledVector(p.fwd, 0.3), span = p.mover.rig.a + p.mover.rig.b + 0.13;
     const point = V(), normal = V(), x = V(), y = V(), z = V();
     const target = () => {
       if (first) {
         camera.updateMatrixWorld();
         camera.matrixWorld.extractBasis(x, y, z);
         const clock = x.x > 0 ? 1 : -1; // which side of the screen the swinging hand comes from
-        point.setFromMatrixPosition(camera.matrixWorld).addScaledVector(z, -0.2).addScaledVector(x, 0.11 * clock).addScaledVector(y, -0.05);
-        normal.copy(z).negate().addScaledVector(x, 0.5 * clock).normalize();
+        // your eye is out of reach: the hand comes to a spot in your picture, as near you as the arm goes
+        camera.getWorldPosition(eye);
+        const ray = point.set(0.42 * clock, 0.2, 0.5).unproject(camera).sub(eye).normalize().clone();
+        let near = 0.2, far = 1.2;
+        for (let i = 0; i < 12; i++) {
+          const mid = (near + far) / 2;
+          if (point.copy(eye).addScaledVector(ray, mid).distanceTo(leant) > span) near = mid; else far = mid;
+        }
+        point.copy(eye).addScaledVector(ray, far);
       } else {
         to.head.updateWorldMatrix(true, false);
         point.copy(to.cheek.at).applyMatrix4(to.head.matrixWorld);
@@ -1239,7 +1274,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           // of sight, where your arm ends comfortably, so the back stays put and nothing stretches
           camera.getWorldPosition(eye);
           worldPos(hand.upper, shoulder);
-          const reach = (hand.a + hand.b) * 0.96 + 0.07, far = point.clone();
+          const reach = (hand.a + hand.b) * 0.9 + 0.07, far = point.clone(); // short of straight: the elbow hangs
           let lo = 0, hi = 1;
           for (let i = 0; i < 8; i++) {
             const mid = (lo + hi) / 2;
@@ -1250,8 +1285,15 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       }
       return { point, normal };
     };
-    playSlap(p.mover, target, () => landed(p, to, side), { short: reducedMotion, lunge: own ? 0.3 : 1 });
-    if (!reducedMotion && !first) to.brace = 1; // leans in to meet it, seated
+    // your own swing is drawn in your picture, so wind-up and follow-through read at any window shape
+    const screen = own ? (nx, ny, far) => {
+      camera.updateMatrixWorld();
+      const from = camera.getWorldPosition(V()), sign = camera.matrixWorld.elements[0] * p.right.x * (p.mover.S === 'R' ? 1 : -1) > 0 ? 1 : -1;
+      return V(nx * sign, ny, 0.5).unproject(camera).sub(from).setLength(far).add(from);
+    } : null;
+    playSlap(p.mover, target, () => landed(p, to, side), { short: reducedMotion, lunge: own ? 0 : 1, screen });
+    // leans in to meet it, seated; not for your own swing, which only has to cover the cheek in your picture
+    if (!reducedMotion && !first && !own) to.brace = 0.5;
     return true;
   }
 
@@ -1676,7 +1718,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   const ink = (color, opacity, extra) => new THREE.MeshBasicMaterial({ color, opacity, transparent: true, depthWrite: false, toneMapped: false, ...extra });
   const KINDS = {
     //        material                                                      size        lift    pool
-    last: [ink(0xd9932f, 0.34, { alphaMap: tex.fill }), SQ, 0.0003, 2],
+    last: [ink(0xe0a03a, 0.5, { alphaMap: tex.fill }), SQ, 0.0003, 2],
     mark: [ink(0x8e2a14, 0.5, { alphaMap: tex.fill }), SQ, 0.00035, 16],
     selected: [ink(0xe8a53a, 0.55, { alphaMap: tex.fill }), SQ, 0.0004, 1],
     check: [ink(0xc4180a, 0.9, { alphaMap: tex.glow }), SQ * 1.35, 0.0005, 1],
@@ -1695,35 +1737,42 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     return m;
   })]));
   const arrowInk = ink(0x8f4f08, 0.74, { side: THREE.DoubleSide });
+  const lastInk = ink(0x2f8a5b, 0.6, { side: THREE.DoubleSide }); // the other player's last move, fainter than your own arrows
+  const ghostInk = ink(0x3fae74, 0.34, { side: THREE.DoubleSide, depthTest: false }); // the part of it that pieces hide
   const arrowCache = new Map();
   const arrows = new THREE.Group();
   marksGroup.add(arrows);
   /** A flat inlaid arrow; a knight's turns the corner. */
-  function arrow(from, to) {
-    const k = `${nearColor}${from}${to}`;
+  function arrow(from, to, paint = arrowInk) {
+    const k = `${nearColor}${from}${to}${paint.id}`;
     if (!arrowCache.has(k)) {
       const a = squareAt(from), b = squareAt(to);
       const df = Math.abs(to.charCodeAt(0) - from.charCodeAt(0)), dr = Math.abs(to[1] - from[1]);
       const path = [a];
       if ((df === 1 && dr === 2) || (df === 2 && dr === 1)) path.push(dr === 2 ? V(a.x, a.y, b.z) : V(b.x, a.y, a.z));
       path.push(b);
-      const w = 0.0075, head = 0.021, pts = [], tri = (p, q, r) => pts.push(p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z);
+      const wide = paint === lastInk ? 1.2 : 1, barb = paint === lastInk ? 2.3 : 2.6; // part of it lies behind the piece that moved
+      const w = 0.0075 * wide, head = 0.021 * wide, pts = [], tri = (p, q, r) => pts.push(p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z);
+      const dirs = path.slice(1).map((p, i) => p.clone().sub(path[i]).normalize());
+      const side = (dir) => V(dir.z, 0, -dir.x).multiplyScalar(w);
       for (let i = 0; i < path.length - 1; i++) {
-        const dir = path[i + 1].clone().sub(path[i]).normalize();
-        const n = V(dir.z, 0, -dir.x).multiplyScalar(w);
-        const s = path[i].clone().addScaledVector(dir, i === 0 ? SQ * 0.38 : -w);
-        const e = path[i + 1].clone().addScaledVector(dir, i === path.length - 2 ? -head * 1.4 : w);
-        tri(s.clone().add(n), s.clone().sub(n), e.clone().add(n));
-        tri(e.clone().add(n), s.clone().sub(n), e.clone().sub(n));
+        const dir = dirs[i], n = side(dir);
+        // legs share a mitred corner, so the see-through paint never doubles up
+        const s = path[i].clone().addScaledVector(dir, i === 0 ? SQ * (paint === lastInk ? 0.1 : 0.38) : 0);
+        const e = path[i + 1].clone().addScaledVector(dir, i === path.length - 2 ? -Math.min(head * 1.4, path[i + 1].distanceTo(path[i]) - 2 * w) : 0);
+        const ns = i === 0 ? n : n.clone().add(side(dirs[i - 1])), ne = i === path.length - 2 ? n : n.clone().add(side(dirs[i + 1]));
+        tri(s.clone().add(ns), s.clone().sub(ns), e.clone().add(ne));
+        tri(e.clone().add(ne), s.clone().sub(ns), e.clone().sub(ne));
         if (i === path.length - 2) {
           const tip = path[i + 1].clone().addScaledVector(dir, head * 0.25);
-          tri(e.clone().addScaledVector(n, 2.6), e.clone().addScaledVector(n, -2.6), tip);
+          tri(e.clone().addScaledVector(n, barb), e.clone().addScaledVector(n, -barb), tip);
         }
       }
       const geometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-      const m = new THREE.Mesh(geometry, arrowInk);
+      const m = new THREE.Mesh(geometry, paint);
       m.position.y = 0.0012;
       m.renderOrder = 3;
+      if (paint === lastInk) m.add(Object.assign(new THREE.Mesh(geometry, ghostInk), { renderOrder: 3 }));
       arrowCache.set(k, m);
     }
     return arrowCache.get(k);
@@ -1748,6 +1797,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     if (marks.cursor) put('cursor', marks.cursor);
     for (const [kind, pool] of Object.entries(pools)) pool.forEach((m, i) => { m.visible = i < (used[kind] || 0); });
     arrows.clear();
+    if (marks.last?.arrow) arrows.add(arrow(marks.last.from, marks.last.to, lastInk));
     for (const a of marks.arrows || []) arrows.add(arrow(a.from, a.to));
   }
 
@@ -1840,7 +1890,8 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           .transformDirection(camera.matrixWorldInverse);
       }
       const u = holes.get(p);
-      u.uCut.value = own ? 0.1 : 0;
+      // a swung arm shows more of its sleeve, so the faded end moves up to the shoulder
+      u.uCut.value = own ? 0.1 - 0.07 * (p.mover.queue[0]?.strike ? p.mover.align : 0) : 0;
       // your own arm thins whenever it has left its rest, except to shake hands; the other player's stays solid
       const away = (h) => h.hover || h.wrist.distanceToSquared(h.restWrist) > 0.0009;
       const working = own && (held?.hand.person === p || (![p.mover, p.other].some((h) => h.queue.some((q) => q.solid)) && (p.mover.queue.length > 0 || away(p.mover) || away(p.other))));
@@ -1951,7 +2002,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       const angle = man.tilt.length();
       if (angle > 1e-4) man.mesh.quaternion.premultiply(qt.setFromAxisAngle(p3.set(man.tilt.z, 0, -man.tilt.x).normalize(), angle));
     }
-    for (const k of kings) {
+    for (const k of lookingBack ? [] : kings) {
       // the mated king rocks over the edge of its base and lands
       k.t = Math.min(1, k.t + dt / 0.62);
       const bounce = k.t < 0.72 ? (k.t / 0.72) ** 2 : 1 - Math.sin(((k.t - 0.72) / 0.28) * Math.PI) * 0.07;
@@ -2047,6 +2098,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     reset,
     play,
     sync,
+    show,
     select,
     hover,
     drag,
@@ -2178,7 +2230,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     for (const m of [o.material].flat().filter(Boolean)) for (const v of Object.values(m)) if (v?.isTexture && v.image) renderer.initTexture(v);
   });
   const warm = ['wK', 'bK', 'wQ', 'bQ'].map((n) => { const m = parts[n].clone(); scene.add(m); return m; });
-  arrows.add(arrow('g1', 'f3'));
+  arrows.add(arrow('g1', 'f3'), arrow('g1', 'f3', lastInk));
   for (const p of people) {
     for (const action of Object.values(p.actions)) {
       action.play();
