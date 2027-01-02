@@ -65,6 +65,24 @@ legend { color: var(--faded); font-size: 0.85rem; margin-bottom: 4px; }
 #places span { gap: 3px; padding: 4px; }
 #places img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 2px; }
 #places small:empty { display: none; }
+/* the card is longer than a phone: Start stays in reach, and focus is never left under it */
+#setup { scroll-padding-bottom: 60px; }
+#start { position: sticky; bottom: 0; flex: none; }
+/* shown while there is more below (main.js): the card fades out above Start, with a chevron */
+#setup.more #start { box-shadow: 0 16px 0 2px rgb(20 12 6); } /* or the card's padding lets a sliver through below it */
+#setup.more #start::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 40px; background: linear-gradient(transparent, rgb(20 12 6)); pointer-events: none; }
+#setup.more #start::after { content: ""; position: absolute; left: calc(50% - 6px); bottom: calc(100% + 10px); width: 8px; height: 8px; border: solid var(--ivory); border-width: 0 2px 2px 0; rotate: 45deg; pointer-events: none; }
+.pair { display: contents; }
+/* a row of faces a seat, scrolling sideways */
+.faces { display: flex; gap: 4px; overflow-x: auto; position: relative; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+/* four and a bit at any width: the cut one says the row goes on */
+.faces label { flex: 0 0 calc((100% - 16px) / 4.45); position: relative; display: flex; }
+.faces input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.faces span { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--edge); border-radius: 4px; font-size: 0.7rem; line-height: 1.15; text-align: center; pointer-events: none; }
+.faces img { width: 56px; height: 56px; object-fit: cover; border-radius: 2px; }
+.faces small:empty { display: none; }
+.faces input:checked + span { background: var(--brass); border-color: var(--brass); color: #1d1308; }
+.faces input:focus-visible + span { outline: 2px solid var(--ivory); outline-offset: -4px; }
 
 .switch { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; line-height: 1.2; }
 .switch input { width: 20px; height: 20px; flex: none; accent-color: var(--brass); }
@@ -96,8 +114,11 @@ progress::-moz-progress-bar { background: var(--brass); }
 #moves li { display: contents; }
 #moves b { font-weight: 400; color: var(--faded); text-align: right; }
 #moves:empty::before { content: "No moves yet"; color: var(--faded); grid-column: 1 / -1; }
-#menu .row { margin-top: 6px; }
 #resign.armed { background: #7c2a1c; border-color: #d9785f; }
+/* narrow enough to sit between your resting hands on a phone */
+#ends { display: flex; gap: 6px; }
+#ends button { width: 88px; min-height: 44px; padding: 4px; font-size: 0.85rem; line-height: 1.15; background: var(--panel); }
+#ends button.armed { background: #7c2a1c; }
 
 #notice { position: fixed; left: 50%; translate: -50% 0; top: max(128px, 18dvh); width: min(340px, calc(100vw - 20px)); padding: 12px; display: flex; flex-direction: column; gap: 10px; text-align: center; }
 #notice .row:empty { display: none; }
@@ -108,6 +129,9 @@ progress::-moz-progress-bar { background: var(--brass); }
 #status:empty { display: none; }
 #press { min-height: 56px; min-width: 200px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.5); }
 
+#slap, #punch { min-width: 72px; }
+#antic-why { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 104px); right: var(--gap); max-width: 152px; padding: 4px 8px; background: var(--panel); border: 1px solid var(--edge); border-radius: 4px; font-size: 0.75rem; line-height: 1.25; color: var(--faded); text-align: right; }
+#punch { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 52px); right: calc(var(--gap) + 80px); background: var(--panel); }
 #pause { position: fixed; top: calc(max(10px, env(safe-area-inset-top)) + 104px); right: var(--gap); background: var(--panel); }
 body.paused .vignette { background: rgb(10 6 3 / 0.38); }
 
@@ -138,6 +162,26 @@ dialog[open] { display: flex; flex-direction: column; gap: 12px; }
   /* keep the near rank clear: status left of the board, clock button on the clock's side */
   .foot { flex-direction: row; justify-content: space-between; align-items: flex-end; }
   .foot .row { margin-left: auto; }
+}
+
+/* wider than tall: the bottom right corner is free, stacked so as to stay clear of the spare queen */
+@media (orientation: landscape) {
+  #ends { position: fixed; right: var(--gap); bottom: max(10px, env(safe-area-inset-bottom)); flex-direction: column; }
+  #ends button { width: 112px; font-size: 0.95rem; }
+  #hud:has(#press:not([hidden]), #claim:not([hidden])) #ends { bottom: calc(max(10px, env(safe-area-inset-bottom)) + 64px); }
+}
+
+/* wider than a phone: tight enough to be all on screen in a 720 px window, and narrow enough to leave
+   the people behind it in sight */
+@media (min-width: 621px) {
+  #setup { width: 400px; gap: 6px; padding: 10px 16px; }
+  #setup h1 { font-size: 1.2rem; }
+  #setup .pair { display: grid; grid-template-columns: 3fr 4fr; gap: 8px; }
+  #setup .switches { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  #places span { flex-direction: row; justify-content: flex-start; gap: 8px; }
+  #places img { width: 64px; }
+  .faces img { width: 48px; height: 48px; }
+  .credits summary { min-height: 32px; }
 }
 
 @media (max-width: 620px) {

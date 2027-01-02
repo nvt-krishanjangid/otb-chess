@@ -275,16 +275,18 @@ export function createBot({ createWorker, random, setTimeout, clearTimeout, now,
     if (!st.offer || st.offer === side) return;
     if (game !== current) newGame(game);
     if (offer) return;
+    const plies = game.snapshot(now()).moves.length;
     const fire = () => {
       clearTimeout(offer.timer);
       offer = null;
       const s = game.state(now());
-      if (!s.offer || s.offer === side) return;
+      // moved on before the answer: the offer has lapsed
+      if (!s.offer || s.offer === side || game.snapshot(now()).moves.length !== plies) return;
       const moveNumber = Number(game.snapshot(now()).fen.split(' ')[5]);
       const yes = score <= -60 || (Math.abs(score) <= 30 && moveNumber > 30) || (s.clock[side] < 10000 && score <= 100);
       act({ type: 'answer', yes });
     };
-    offer = { fire, timer: setTimeout(fire, 1000 + random() * 1000) };
+    offer = { fire, timer: setTimeout(fire, 1000 + random() * 500) };
   }
 
   boot();

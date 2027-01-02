@@ -14,10 +14,13 @@ export const SAMPLES = {
   check: ['bell-alt.wav'], // a desk bell, played low and damped until it sounds like struck brass
   mate: ['mate-chord.wav'],
   ambience: ['fire-loop.wav'],
-  // play-fighting: the smack and the person hit saying so, one voice per character model
+  // play-fighting: the smack or the blow, and the person hit saying so, one voice per character model
   slap: ['slap-1.wav'],
-  'oh-f': ['oh-f.wav'],
-  'oh-m': ['oh-m.wav'],
+  punch: ['punch-1.wav'],
+  'aah-f': ['aah-f.wav'],
+  'aah-m': ['aah-m.wav'],
+  'huh-f': ['huh-f.wav'], // an offered hand swatted away
+  'huh-m': ['huh-m.wav'],
 };
 
 export const PIECE_PITCH = { p: 420, n: 360, b: 350, r: 330, q: 290, k: 260 };
@@ -34,7 +37,7 @@ export const VOICING = {
   k: { rate: 0.9, body: 3.5, gain: 1 },
 };
 // every recording is levelled to these peaks, whatever it was recorded at
-const LEVEL = { place: 0.6, capture: 0.5, press: 0.45, topple: 0.6, check: 0.5, mate: 0.6, slap: 0.45, 'oh-f': 0.35, 'oh-m': 0.35 };
+const LEVEL = { place: 0.6, capture: 0.5, press: 0.45, topple: 0.6, check: 0.5, mate: 0.6, slap: 0.45, punch: 0.35, 'aah-f': 0.32, 'aah-m': 0.32, 'huh-f': 0.32, 'huh-m': 0.32 };
 LEVEL.ambience = LEVEL.place * db(-38); // the fire is barely there under the knocks
 
 // Any variant but the one just played.
@@ -179,6 +182,12 @@ const RECIPES = {
     add(o, r, 0, filter(burst(r, n, 0.012), r, 'bandpass', 1500, 0.8), 2);
     add(o, r, 0.002, filter(burst(r, n, 0.004), r, 'highpass', 3000), 0.8);
     partial(o, r, 0, 190, 0.5, 0.06, { freqEnd: 120 });
+  }],
+  // a fist: the weight of it, a soft dull smack on top, and next to nothing bright
+  punch: [0.22, 0.6, (o, r, n) => {
+    partial(o, r, 0, 115, 1, 0.09, { freqEnd: 52 });
+    add(o, r, 0, filter(burst(r, n, 0.016), r, 'lowpass', 420), 1.6);
+    add(o, r, 0.001, filter(burst(r, n, 0.004), r, 'bandpass', 900, 0.9), 0.35);
   }],
   press: [0.12, 0.45, (o, r, n) => {
     add(o, r, 0, filter(burst(r, n, 0.008), r, 'bandpass', 2800, 2), 2.4);
@@ -535,11 +544,15 @@ export function createAudio({ context, samples: manifest = SAMPLES, places = PLA
       const pan = Math.max(-0.6, Math.min(0.6, (position?.x ?? 0) * 1.2));
       const { rate, gain: varied } = vary();
       const gain = varied * (soft ? 0.4 : fast ? 1.15 : 1); // blitz hands put pieces down harder
+      const say = (cue, opts) => { if (recorded[cue]?.length) play(cue, { pan, rate, ...opts }); }; // never quite the same twice
       if (kind === 'slap' || kind === 'punch') {
-        play('slap', { rate, gain, pan });
-        if (recorded[`oh-${voice}`]?.length) play(`oh-${voice}`, { delay: 0.13, pan });
+        play(kind, { rate, gain, pan });
+        say(`aah-${voice}`, { delay: 0.13, gain: varied * (kind === 'punch' ? 1.25 : 1) }); // a punch draws a little more
         return;
       }
+      // a refused handshake: the hand is brushed aside with a "huh"; `huh` alone when nothing is swatted
+      if (kind === 'swat') play('slap', { rate, gain: gain * 0.3, pan });
+      if (kind === 'swat' || kind === 'huh') return say(`huh-${voice}`, { gain: varied });
       const man = type in VOICING ? type : 'p';
       if (kind === 'press' || kind === 'topple') return play(kind, { rate, gain, pan });
       if (kind !== 'capture') return play('place', { piece: man, rate, gain, pan });

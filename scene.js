@@ -10,11 +10,13 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   Person, fitView, framePoints, clockAt, arrange, BOARD, SEAT, minJerk, goHome, playMove, playQuick, playOwnPromotion,
-  playPress, playHandshake, solveShake, playSlap, retreat, worldPos,
+  playPress, playHandshake, solveShake, playSlap, retreat, worldPos, playOffer, playSwat, playPushed, playHome, playRub, STING,
 } from './players.js';
+import { polish, reshapeTops } from './pieces.js';
 import { PLACES, PEOPLE, DEFAULT_PLACE, DEFAULT_PEOPLE } from './catalog.js';
 
 const { square: SQ, half: HALF, top: TOP } = BOARD;
+const TOP_EYE = 1.1; // metres over the board, seen from above: far enough that the men at the edges barely lean
 const TABLE = 0.76;
 const TIERS = {
   high: { dpr: [1.5, 1.35, 1.2, 1.1, 1.0], post: true, ao: true, shadow: 2048 },
@@ -55,11 +57,23 @@ const radial = (stops) => canvasTexture(128, (g, w) => {
 
 const url = (path) => new URL(path, import.meta.url).href;
 
+/** A texture whose download reports as it goes (an <img> reports nothing until it is done). */
+async function loadPhoto(path, onProgress) {
+  const src = URL.createObjectURL(await new THREE.FileLoader().setResponseType('blob').loadAsync(url(path), onProgress));
+  try {
+    return await new THREE.TextureLoader().loadAsync(src);
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+
 /** The two files of a place: its photograph (half size on a phone) and its light. */
 async function loadPlace(entry, small, onProgress = () => {}) {
+  const got = [0, 0]; // without a length from the server, each chunk still moves the number
+  const step = (i) => (e) => { got[i] = e.total ? e.loaded / e.total : e.loaded / (e.loaded + 5e5); onProgress(0.75 * got[0] + 0.25 * got[1]); };
   const [photo, light] = await Promise.allSettled([
-    new THREE.TextureLoader().loadAsync(url((small && entry.photoLow) || entry.photo)),
-    new HDRLoader().loadAsync(url(entry.light), (e) => { if (e.total) onProgress(e.loaded / e.total); }),
+    loadPhoto((small && entry.photoLow) || entry.photo, step(0)),
+    new HDRLoader().loadAsync(url(entry.light), step(1)),
   ]);
   if (photo.status !== 'fulfilled' || light.status !== 'fulfilled') {
     photo.value?.dispose();
@@ -105,6 +119,30 @@ function dress(mesh, fn) {
   mesh.material = dressed.get(old);
 }
 
+/** Frees what one person holds on the graphics card. `shared` is the room light, which stays. */
+function free(root, shared) {
+  const materials = new Set();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    o.geometry.dispose();
+    o.skeleton?.dispose();
+    for (const m of [o.material].flat()) materials.add(m);
+  });
+  for (const [old, next] of dressed) {
+    if (!materials.has(next)) continue;
+    materials.add(old);
+    dressed.delete(old);
+  }
+  for (const m of materials) {
+    for (const v of Object.values(m)) {
+      if (!v?.isTexture || v === shared) continue;
+      v.dispose();
+      v.source.data?.close?.();
+    }
+    m.dispose();
+  }
+}
+
 const physical = (old, extra) => Object.assign(new THREE.MeshPhysicalMaterial({
   name: old.name, map: old.map, normalMap: old.normalMap, roughnessMap: old.roughnessMap,
   roughness: old.roughnessMap ? 1 : old.roughness, metalness: old.metalness, color: old.color,
@@ -118,18 +156,21 @@ const physical = (old, extra) => Object.assign(new THREE.MeshPhysicalMaterial({
  * The own arm: where it covers the board it turns see-through while the hand is working, except the
  * hand on the man. Near the shoulder it dissolves, so no torn geometry is ever seen.
  */
-function seeThrough(material) {
+function seeThrough(material, sleeves) {
   const uniforms = {
-    uFade: { value: 0 }, uSolid: { value: 0 }, uGrip: { value: new THREE.Vector3() },
-    uShoulder: { value: [new THREE.Vector3(), new THREE.Vector3()] }, uCut: { value: 0 }, uMeasure: { value: 0 },
+    uPale: { value: sleeves === 'bare' ? 0 : 0.6 }, uFade: { value: 0 }, uSolid: { value: 0 }, uGrip: { value: new THREE.Vector3() },
+    uCut: { value: new THREE.Vector2() }, uMeasure: { value: 0 },
   };
   material.transparent = true;
   material.forceSinglePass = true;
   material.onBeforeCompile = (s) => {
     Object.assign(s.uniforms, uniforms);
+    s.vertexShader = withArm(s.vertexShader);
     s.fragmentShader = s.fragmentShader
-      .replace('void main() {', `uniform vec3 uGrip, uShoulder[2];
-uniform float uFade, uSolid, uCut, uMeasure;
+      .replace('void main() {', `uniform vec3 uGrip;
+uniform float uFade, uSolid, uMeasure, uPale;
+uniform vec2 uCut; // right and left arm
+varying vec3 vArm; // arm's share, metres along it from the shoulder, which arm
 // does the eye's ray through this point of the arm go on to meet the board (at height y)?
 float overBoard(vec3 ray, float y, float farthest) {
   if (ray.y >= 0.0) return 0.0;
@@ -152,12 +193,10 @@ void main() {`)
           float rim = 1.0 - abs(dot(normal, normalize(vViewPosition)));
           keep = mix(1.0, 0.36 + 0.38 * rim * rim, thin);
           float pale = smoothstep(0.25, 0.65, dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114)));
-          gl_FragColor.rgb *= 1.0 - 0.6 * thin * pale; // a white cuff must not glow through
+          gl_FragColor.rgb *= 1.0 - uPale * thin * pale; // a white cuff must not glow through
         }
-        if (uCut > 0.0) {
-          float near = min(distance(at, uShoulder[0]), distance(at, uShoulder[1]));
-          keep *= smoothstep(uCut, uCut + 0.04, near) * smoothstep(0.13, 0.19, length(at));
-        }
+        ${ARM_ONLY}
+        if (uCut.x != 0.0) keep *= smoothstep(0.1, 0.12, length(at));
         if (keep < 0.02) discard;
         gl_FragColor.a = keep;
         if (uMeasure > 0.5) gl_FragColor.rgb = vec3(1.0);`);
@@ -166,12 +205,56 @@ void main() {`)
   return uniforms;
 }
 
+// drop your own shoulders and lapels, and the sleeve above the cut (both passes of the arm)
+const ARM_ONLY = 'if (uCut.x != 0.0 && (vArm.x < 0.5 || vArm.y < (vArm.z < 0.5 ? uCut.x : uCut.y))) discard;';
+const withArm = (vertex) => `attribute vec3 aArm;
+varying vec3 vArm;
+${vertex.replace('#include <begin_vertex>', '#include <begin_vertex>\n vArm = aArm;')}`;
+
+/**
+ * For your own view, per vertex: how much it moves with an arm (upper arm down, against collar and
+ * back), how far along that arm it lies from the shoulder joint in metres, and which arm (0 right).
+ */
+function markArms(mesh, rigs) {
+  const { skeleton, bindMatrix } = mesh;
+  const { skinIndex, skinWeight, position } = mesh.geometry.attributes;
+  const at = (bone) => V().setFromMatrixPosition(skeleton.boneInverses[skeleton.bones.indexOf(bone)].clone().invert());
+  const arms = [rigs.R, rigs.L].map((rig) => {
+    const shoulder = at(rig.upper), axis = at(rig.fore).sub(shoulder), metres = rig.a / axis.length();
+    return {
+      shoulder, axis: axis.normalize(), metres,
+      own: skeleton.bones.map((bone) => {
+        for (let b = bone; b; b = b.parent) if (b === rig.upper) return 1;
+        return 0;
+      }),
+    };
+  });
+  const out = new Float32Array(position.count * 3), p = V();
+  for (let v = 0; v < position.count; v++) {
+    const share = arms.map((arm) => [0, 1, 2, 3].reduce((sum, k) => sum + arm.own[skinIndex.getComponent(v, k)] * skinWeight.getComponent(v, k), 0));
+    p.fromBufferAttribute(position, v).applyMatrix4(bindMatrix);
+    // collar and back belong to neither arm: take the nearer one, they are dropped anyway
+    const side = share[0] === share[1] ? +(p.distanceTo(arms[1].shoulder) < p.distanceTo(arms[0].shoulder)) : +(share[1] > share[0]);
+    const arm = arms[side];
+    out.set([share[0] + share[1], p.sub(arm.shoulder).dot(arm.axis) * arm.metres, side], v * 3);
+  }
+  mesh.geometry.setAttribute('aArm', new THREE.BufferAttribute(out, 3));
+}
+
 /** A depth pass drawn just before the arm, so a see-through arm shows one surface, not its insides. */
-function depthFirst(mesh) {
+function depthFirst(mesh, { uCut }) {
   const under = new THREE.SkinnedMesh(mesh.geometry, new THREE.MeshBasicMaterial({
     colorWrite: false, transparent: true, side: THREE.DoubleSide, forceSinglePass: true,
     polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
   }));
+  // shown for your own arm only. It must leave out exactly what the arm leaves out, or the inside of
+  // the sleeve is hidden behind a part that is never drawn and the table shows through in pieces
+  under.material.onBeforeCompile = (s) => {
+    s.uniforms.uCut = uCut;
+    s.vertexShader = withArm(s.vertexShader);
+    s.fragmentShader = `uniform vec2 uCut;\nvarying vec3 vArm;\n${s.fragmentShader.replace('void main() {', `void main() {\n ${ARM_ONLY}`)}`;
+  };
+  under.material.customProgramCacheKey = () => 'see-through-depth';
   under.name = 'prepass';
   under.bind(mesh.skeleton, mesh.bindMatrix);
   under.position.copy(mesh.position);
@@ -206,12 +289,24 @@ function dressPeople(person) {
       return m;
     });
   }
-  return seeThrough(person.parts.arms.material);
+  return seeThrough(person.parts.arms.material, person.entry.sleeves);
 }
 
 /** Her scalp is a smooth shell painted dark, so it ends in a helmet's edge. A few thin, broken
  *  layers over the dark part of it, strands running front to back, give the edge and the hairline
  *  some air. `eye` is the eye height and depth in the head's bind pose. */
+function solidCore(hair) {
+  // the thick of each strand writes depth first, so layers of cards cannot show through one another
+  const material = hair.material.clone();
+  Object.assign(material, { transparent: false, depthWrite: true, alphaTest: 0.6 });
+  const core = new THREE.SkinnedMesh(hair.geometry, material);
+  core.bind(hair.skeleton, hair.bindMatrix);
+  core.frustumCulled = false;
+  core.receiveShadow = true;
+  hair.add(core);
+  return core;
+}
+
 function fuzz(head, eye) {
   return [1, 2, 3, 4].map((layer) => {
     const material = new THREE.MeshPhysicalMaterial({ map: head.material.map, color: 0xb0b0b0, roughness: 1, specularIntensity: 0.06, transparent: true, depthWrite: false });
@@ -227,7 +322,7 @@ function fuzz(head, eye) {
         float edgeOn = 1.0 - 0.75 * smoothstep(0.2, 0.65, abs(dot(normalize(vNormal), normalize(vViewPosition))));
         diffuseColor.a = scalp * edgeOn * ${(0.9 - layer * 0.16).toFixed(3)};`);
     };
-    material.customProgramCacheKey = () => `fuzz${layer}`;
+    material.customProgramCacheKey = () => `fuzz${layer} ${eye.y.toFixed(4)} ${eye.z.toFixed(4)}`;
     const shell = new THREE.SkinnedMesh(head.geometry, material);
     shell.bind(head.skeleton, head.bindMatrix);
     shell.frustumCulled = false;
@@ -297,12 +392,53 @@ class SceneFocusPass extends Pass {
   }
 }
 
+// the red of a blow, over the cheek's own plane (metres: x along the fingers, y toward the thumb, z out):
+// soreAmp.x is the print of a hand around the point `at`, soreAmp.y the round flush of a fist around `knot`
+const SORE_GLSL = `float soreBar(vec2 p, vec2 a, vec2 b, float r) {
+  vec2 d = b - a;
+  return length(p - a - d * clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0)) - r;
+}
+float soreNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  vec4 h = fract(sin(vec4(dot(i, vec2(12.9898, 78.233)), dot(i + vec2(1, 0), vec2(12.9898, 78.233)),
+    dot(i + vec2(0, 1), vec2(12.9898, 78.233)), dot(i + vec2(1, 1), vec2(12.9898, 78.233)))) * 43758.5453);
+  return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
+}
+float soreSide(float z) { return 1.0 - smoothstep(0.03, 0.055, abs(z)); } // not through to the nose or the ear
+float sore(vec3 at, vec3 knot) {
+  float red = 0.0;
+  if (soreAmp.x > 0.0) {
+    vec2 q = at.xy;
+    float halo = exp(-dot(q, q) / 0.0012);
+    float d = (length((q - vec2(-0.019, -0.001)) / vec2(0.02, 0.023)) - 1.0) * 0.021;
+    d = min(d, soreBar(q, vec2(-0.004, -0.0185), vec2(0.028, -0.025), 0.0052));
+    d = min(d, soreBar(q, vec2(0.0, -0.0065), vec2(0.041, -0.0085), 0.0056));
+    d = min(d, soreBar(q, vec2(0.0, 0.0058), vec2(0.043, 0.0082), 0.0056));
+    d = min(d, soreBar(q, vec2(-0.004, 0.018), vec2(0.033, 0.024), 0.0052));
+    d = min(d, soreBar(q, vec2(-0.028, 0.014), vec2(-0.008, 0.037), 0.006));
+    red = soreAmp.x * max(0.9 * (1.0 - smoothstep(-0.0045, 0.0055, d)), 0.3 * halo) * soreSide(at.z);
+  }
+  if (soreAmp.y > 0.0) { // deepest in the middle, no edge to it
+    float r = dot(knot.xy, knot.xy);
+    red = max(red, soreAmp.y * min(1.65, 1.45 * exp(-r / 0.00065) + 0.5 * exp(-r / 0.0018)) * soreSide(knot.z));
+  }
+  return red * (0.86 + 0.28 * soreNoise(at.xy * 260.0));
+}
+`;
+
 const FinishShader = {
-  uniforms: { tDiffuse: { value: null }, time: { value: 0 } },
+  uniforms: { tDiffuse: { value: null }, time: { value: 0 }, smear: { value: 0 }, flush: { value: new THREE.Vector2() } },
   vertexShader: FocusShader.vertexShader,
-  fragmentShader: `uniform sampler2D tDiffuse; uniform float time; varying vec2 v;
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float time; uniform float smear; uniform vec2 flush; varying vec2 v;
     void main(){
       vec3 c = texture2D(tDiffuse, v).rgb;
+      if (smear > 0.0) {
+        vec2 d = vec2(smear, smear * 0.25);
+        c = (c + texture2D(tDiffuse, v - d).rgb + texture2D(tDiffuse, v - d * 0.5).rgb
+          + texture2D(tDiffuse, v + d * 0.5).rgb + texture2D(tDiffuse, v + d).rgb) / 5.0;
+      }
+      if (flush.x > 0.0) c = mix(c, c * vec3(1.14, 0.8, 0.78), flush.x * smoothstep(0.55, 1.0, flush.y > 0.0 ? v.x : 1.0 - v.x));
       float n = fract(sin(dot(gl_FragCoord.xy + time * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
       float l = dot(c, vec3(0.299, 0.587, 0.114));
       c = mix(c, c * c * (3.0 - 2.0 * c), 0.12);            // a gentle film toe and shoulder
@@ -462,8 +598,16 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   }
   // head and eyes keep their own handle on the room light, so it can be weaker on skin
   const skinOf = (p) => [p.parts.head.material, p.parts.eyes.material];
+  function roomLight(p) {
+    for (const m of skinOf(p)) {
+      m.envMap = scene.environment;
+      m.envMapRotation.copy(scene.environmentRotation);
+      m.envMapIntensity = (0.3 * place.env) / 0.62;
+    }
+  }
   // the baked light lives only on the graphics card, so a lost context takes it along
   const restored = () => {
+    for (const p of people) p.sore = null;
     bakeRoomLight();
     renderer.shadowMap.needsUpdate = true;
   };
@@ -489,6 +633,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   let tableTop = null;
   assets.set.scene.updateMatrixWorld(true);
   for (const o of [...assets.set.scene.children]) parts[o.name] = o;
+  reshapeTops(THREE, parts);
   const still = new THREE.Group();
   scene.add(still);
   assets.set.scene.traverse((o) => {
@@ -646,10 +791,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     scene.environmentRotation.y = entry.yaw;
     scene.environmentIntensity = entry.env;
     bakeRoomLight();
-    for (const p of people) for (const m of skinOf(p)) {
-      m.envMapRotation.copy(scene.environmentRotation);
-      m.envMapIntensity = (0.3 * entry.env) / 0.62;
-    }
+    for (const p of people) roomLight(p);
     const k = entry.key, az = rad(k.azimuth), el = rad(k.elevation);
     key.position.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).multiplyScalar(k.distance).add(key.target.position);
     key.color.set(k.color);
@@ -726,19 +868,37 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
 
   // ---- people
   const under = new Map(), gripAt = V();
-  const holes = new Map(), glints = new Map(), shells = [];
+  const holes = new Map(), glints = new Map();
   // the scans paint the upper lids nearly black, so a lowered or closing lid read as a hole. Lift the
   // skin that the lid bones carry; `grade` greys and tints a head whose scan is pink and flat
-  const skinShader = (mesh, { lift, grey, tint }) => {
+  const skinShader = (mesh, { lift, grey, tint, matte, shade }, sore) => {
     const ids = ['REyeBlinkTop', 'LEyeBlinkTop'].map((n) => mesh.skeleton.bones.findIndex((b) => b.name.endsWith(n)));
     const tone = tint ? `diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722))), diffuseColor.rgb, ${grey}) * vec3(${tint.join(', ')});` : '';
     mesh.material.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, sore);
+      // the mark sits where it was struck in the bind pose, so it moves with the face; a punch also swells it
+      shader.vertexShader = `uniform vec3 soreAt, soreKnot, soreS, soreT, soreN, soreAmp;\nvarying vec3 vSore, vKnot;\n${shader.vertexShader}`
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec3 soreD = position - soreAt, soreK = position - soreKnot;
+        vSore = vec3(dot(soreD, soreS), dot(soreD, soreT), dot(soreD, soreN));
+        vKnot = vec3(dot(soreK, soreS), dot(soreK, soreT), dot(soreK, soreN));
+        if (soreAmp.y > 0.0) transformed += normal * (soreAmp.y * soreAmp.z * 0.0072 * exp(-dot(vKnot, vKnot) / 0.0005));`);
+      shader.fragmentShader = `uniform vec3 soreAmp;\nvarying vec3 vSore, vKnot;\n${SORE_GLSL}${shader.fragmentShader}`;
       shader.vertexShader = `varying float vLid;\n${shader.vertexShader}`.replace('#include <skinning_vertex>', `#include <skinning_vertex>
         vLid = dot(skinWeight, vec4(equal(skinIndex, vec4(${ids[0]}.0))) + vec4(equal(skinIndex, vec4(${ids[1]}.0))));`);
       shader.fragmentShader = `varying float vLid;\n${shader.fragmentShader}`.replace('#include <color_fragment>',
-        `#include <color_fragment>\n diffuseColor.rgb *= 1.0 + ${lift.toFixed(2)} * smoothstep(0.1, 0.55, vLid);\n ${tone}`);
+        `#include <color_fragment>\n diffuseColor.rgb *= 1.0 + ${lift.toFixed(2)} * smoothstep(0.1, 0.55, vLid);\n ${tone}
+        if (soreAmp.x + soreAmp.y > 0.0) diffuseColor.rgb *= mix(vec3(1.0), vec3(1.04, 0.58, 0.56), sore(vSore, vKnot));`);
+      // hair painted on the head mesh must not shine like skin: at a grazing angle it went pale grey
+      if (matte) shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
+        float painted = 1.0 - smoothstep(0.035, 0.11, dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        material.specularColorBlended *= 1.0 - painted;
+        material.specularF90 *= 1.0 - painted;`);
+      // a face is lit softer than the furniture: the key light's shadow only partly falls on it
+      if (shade) shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_begin>',
+        THREE.ShaderChunk.lights_fragment_begin.replaceAll('.shadowIntensity,', `.shadowIntensity * ${shade.toFixed(2)},`));
     };
-    mesh.material.customProgramCacheKey = () => `skin${lift}${tone}`;
+    mesh.material.customProgramCacheKey = () => `skin${lift}${tone} ${ids} ${matte} ${shade}`; // bone numbers differ per avatar
   };
   // eyes: a little light of their own, or they are two holes once he looks down, and the small
   // reflection that makes them look wet. `glint` is the eyeball normal (view space) that carries it
@@ -752,8 +912,9 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     m.onBeforeCompile = (shader) => {
       shader.uniforms.glint = glint;
       shader.fragmentShader = `uniform vec3 glint;\n${shader.fragmentShader}`.replace('#include <opaque_fragment>',
-        '#include <opaque_fragment>\n gl_FragColor.rgb += vec3(0.6, 0.57, 0.52) * smoothstep(0.9975, 0.9995, dot(normalize(vNormal), glint));');
+        `#include <opaque_fragment>\n gl_FragColor.rgb += vec3(0.6, 0.57, 0.52) * ${(p.entry.glint || 1).toFixed(2)} * smoothstep(${p.entry.glint ? '0.9968, 0.9992' : '0.9975, 0.9995'}, dot(normalize(vNormal), glint));`);
     };
+    m.customProgramCacheKey = () => `eye${p.entry.glint || 1}`;
   };
   /** Where a slap lands: the outermost point of the cheek on the clock side, kept on the head bone. */
   function cheekOf(p) {
@@ -770,42 +931,183 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       best.copy(at);
     }
     const turn = p.head.getWorldQuaternion(new THREE.Quaternion()).invert();
-    return { at: p.head.worldToLocal(best), out: V(1, 0, 0).addScaledVector(p.fwd, 0.45).normalize().applyQuaternion(turn) };
+    // how the head mesh's own coordinates (bind pose) lie in the world, to draw the mark in metres
+    const bone = mesh.skeleton.bones.indexOf(p.head);
+    const lie = new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld.clone().multiply(mesh.bindMatrixInverse)
+      .multiply(p.head.matrixWorld).multiply(mesh.skeleton.boneInverses[bone]).multiply(mesh.bindMatrix));
+    return {
+      at: p.head.worldToLocal(best), out: V(1, 0, 0).addScaledVector(p.fwd, 0.45).normalize().applyQuaternion(turn),
+      lie, turn,
+    };
+  }
+
+  /**
+   * The point of p's face (head mesh coordinates) under `over`, a point of the hand that hit it, looking
+   * along the cheek's normal, or from `eye` for your own swing, which lands in your picture only.
+   */
+  function struckPoint(p, over, eye) {
+    const mesh = p.parts.head, head = mesh.skeleton.bones.indexOf(p.head);
+    p.head.updateWorldMatrix(true, false);
+    const from = eye ?? p.cheek.out.clone().applyQuaternion(p.head.getWorldQuaternion(facing)).multiplyScalar(0.3).add(over);
+    const toMesh = mesh.matrixWorld.clone().multiply(mesh.bindMatrixInverse).multiply(p.head.matrixWorld)
+      .multiply(mesh.skeleton.boneInverses[head]).multiply(mesh.bindMatrix).invert();
+    const o = from.applyMatrix4(toMesh), ray = new THREE.Ray(o, over.clone().applyMatrix4(toMesh).sub(o).normalize());
+    const thin = (0.006 * Math.cbrt(Math.abs(toMesh.determinant()))) ** 2, position = mesh.geometry.attributes.position;
+    const at = V(), hit = V();
+    let first = Infinity, closest = Infinity;
+    for (let i = 0; i < position.count; i++) {
+      const off = ray.distanceSqToPoint(at.fromBufferAttribute(position, i)), along = at.distanceTo(o);
+      if (off < thin ? along >= first : first < Infinity || off >= closest) continue;
+      if (off < thin) first = along; else closest = off;
+      hit.copy(at);
+    }
+    return first < Infinity ? ray.at(first, hit) : hit; // on the line itself, at the skin's depth
+  }
+
+  /** Lay the mark on the struck cheek at `at`, fingers as the striking hand lay (`along`, in the world now). */
+  function markCheek(p, kind, at, along) {
+    const { lie, out, turn } = p.cheek, U = p.soreU;
+    // back to the head as it sat when the cheek was found, so the axes match `lie`
+    const sat = turn.clone().invert(), now = p.head.getWorldQuaternion(new THREE.Quaternion()).invert();
+    const n = out.clone().applyQuaternion(sat), s = along.clone().applyQuaternion(now).applyQuaternion(sat);
+    s.addScaledVector(n, -s.dot(n)).normalize();
+    const t = n.clone().cross(s);
+    if (t.y < 0) t.negate(); // the thumb on top
+    const back = lie.clone().transpose();
+    (kind === 'punch' ? U.soreKnot : U.soreAt).value.copy(at);
+    U.soreS.value.copy(s).applyMatrix3(back);
+    U.soreT.value.copy(t).applyMatrix3(back);
+    U.soreN.value.copy(n).applyMatrix3(back);
+    U.soreAmp.value.z = 1 / Math.cbrt(Math.abs(lie.determinant())); // mesh units in a metre
   }
   const facing = new THREE.Quaternion();
-  function seatPerson(seat, entry, gltf) {
-    const p = new Person(gltf, { ...SEATS[seat], reducedMotion });
+  /** Builds a person for a seat, out of sight. `pause` lets frames through between the heavy solves. */
+  async function seatPerson(seat, entry, gltf, pause) {
+    const p = new Person(gltf, { ...SEATS[seat], rest: entry.rest, face: entry.face, reducedMotion });
     p.entry = entry;
+    markArms(p.parts.arms, p.rigs);
     holes.set(p, dressPeople(p));
-    under.set(p, depthFirst(p.parts.arms));
-    scene.add(p.root);
-    for (const m of skinOf(p)) {
-      m.envMap = scene.environment;
-      m.envMapRotation.copy(scene.environmentRotation);
-      m.envMapIntensity = (0.3 * place.env) / 0.62;
-    }
+    under.set(p, depthFirst(p.parts.arms, holes.get(p)));
+    roomLight(p);
     const skin = p.parts.head.material;
     if (entry.skin.roughness) skin.roughness = entry.skin.roughness;
     if (entry.skin.specular) skin.specularIntensity = entry.skin.specular;
-    skinShader(p.parts.head, entry.skin);
-    if (entry.hair === 'fuzz') {
+    p.soreU = Object.fromEntries(['At', 'Knot', 'S', 'T', 'N', 'Amp'].map((k) => [`sore${k}`, { value: V() }]));
+    p.soreU.amp = p.soreU.soreAmp;
+    skinShader(p.parts.head, entry.skin, p.soreU);
+    p.shells = [];
+    if (entry.hair.includes('fuzz')) {
       p.parts.eyes.geometry.computeBoundingBox();
-      shells.push(...fuzz(p.parts.head, p.parts.eyes.geometry.boundingBox.getCenter(V())));
+      p.shells.push(...fuzz(p.parts.head, p.parts.eyes.geometry.boundingBox.getCenter(V())));
     }
+    if (entry.hair.includes('solid')) p.shells.push(solidCore(p.parts.hair));
     wetEyes(p);
     p.cheek = cheekOf(p);
+    p.touch = { at: V(), out: V() };
     // solve every grip once, at rest, before the first move
+    const rig = p.mover.rig;
     for (const name of Object.keys(parts)) {
       if (!/^[wb][PNBRQK]$/.test(name)) continue;
-      p.mover.rig.pinch(parts[name].userData.gripR);
-      p.mover.rig.pinch(parts[name].userData.gripR + 0.009);
+      for (const radius of [parts[name].userData.gripR, parts[name].userData.gripR + 0.009]) {
+        const solved = rig.pinches.size;
+        rig.pinch(radius);
+        if (rig.pinches.size > solved) await pause?.();
+      }
     }
-    people.push(p);
     return p;
   }
-  const near = seatPerson('near', chosen.near, assets.near);
-  const far = seatPerson('far', chosen.far, assets.far);
+  function sit(p) {
+    roomLight(p); // the place may have changed while this person was being built
+    scene.add(p.root);
+    people.push(p);
+  }
+  function unseat(p) {
+    p.root.removeFromParent();
+    const i = people.indexOf(p);
+    if (i >= 0) people.splice(i, 1);
+    for (const map_ of [holes, under, glints]) map_.delete(p);
+    free(p.root, scene.environment);
+  }
+  let near = await seatPerson('near', chosen.near, assets.near);
+  let far = await seatPerson('far', chosen.far, assets.far);
+  sit(near);
+  sit(far);
   solveShake(near.rigs.R, far.rigs.R); // behind the loading screen, not when the first game ends
+
+  /** Every program and mixer binding a new person needs, so their first move does not hitch. */
+  function warmUp(p) {
+    for (const action of Object.values(p.actions)) {
+      action.play();
+      for (let t = 0; t < 8; t++) p.mixer.update(0.4);
+      action.stop();
+    }
+    p.base.reset().play();
+    p.update(1 / 60, 0);
+  }
+
+  // another character for a seat: the old one stays until the new one is ready. The latest call wins
+  let wantedPeople = 0;
+  const seatOf = (seat) => (seat === 'near' ? near : far);
+  const seated = () => ({ near: near.entry.id, far: far.entry.id });
+  // a swap never snaps a hand or a man in the air: it waits for the frame where both players are still
+  const stillness = [];
+  const handsIdle = () => !held && !offer && !glides.length && people.every((p) => !p.mover.busy && !p.other.busy);
+  async function setPeople(ids, onProgress = () => {}) {
+    const call = ++wantedPeople;
+    const changes = ['near', 'far'].map((seat) => ({ seat, entry: entryOf(PEOPLE, ids?.[seat], seatOf(seat).entry.id) }))
+      .filter(({ seat, entry }) => entry !== seatOf(seat).entry);
+    const got = changes.map(() => 0);
+    const loads = await Promise.allSettled(changes.map(({ entry }, i) => new GLTFLoader().loadAsync(url(`./assets/${entry.file}${small ? '.low.glb' : '.glb'}`), (e) => {
+      got[i] = e.total ? e.loaded / e.total : e.loaded / (e.loaded + 2e6);
+      onProgress((0.8 * got.reduce((a, b) => a + b)) / got.length);
+    })));
+    const made = [];
+    for (const [i, { seat, entry }] of changes.entries()) {
+      const load = loads[i];
+      if (load.status !== 'fulfilled') { console.warn(load.reason); continue; }
+      if (call !== wantedPeople) { free(load.value.scene, scene.environment); continue; }
+      try {
+        const p = await seatPerson(seat, entry, load.value, () => new Promise((done) => setTimeout(done)));
+        await renderer.compileAsync(p.root, camera, scene);
+        p.root.traverse((o) => { for (const m of [o.material].flat().filter(Boolean)) for (const v of Object.values(m)) if (v?.isTexture && v.image) renderer.initTexture(v); });
+        made.push({ seat, p });
+        onProgress(0.8 + (0.2 * made.length) / changes.length);
+      } catch (error) {
+        console.warn(error);
+      }
+    }
+    if (call !== wantedPeople) {
+      for (const { p } of made) unseat(p);
+      return seated();
+    }
+    if (made.length) {
+      const alive = setInterval(() => onProgress(0.99), 1000); // or a long wait reads as a stalled download
+      if (!handsIdle()) await new Promise((done) => stillness.push(done));
+      clearInterval(alive);
+      if (call !== wantedPeople) {
+        for (const { p } of made) unseat(p);
+        return seated();
+      }
+      settle();
+      for (const { seat, p } of made) {
+        unseat(seatOf(seat));
+        sit(p);
+        if (seat === 'near') near = p;
+        else far = p;
+        warmUp(p);
+        p.sprawl(p !== viewer());
+        for (const h of [p.mover, p.other]) {
+          h.wrist.copy(h.restWrist);
+          h.quat.copy(h.restQuat);
+          h.pose.forEach((q, j) => q.copy(h.rig.rest[j]));
+        }
+      }
+      solveShake(near.rigs.R, far.rigs.R);
+      renderer.shadowMap.needsUpdate = true;
+    }
+    onProgress(1);
+    return seated();
+  }
 
   // ---- pieces
   const piecesGroup = new THREE.Group();
@@ -838,10 +1140,10 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     const { h, gripY, gripR, baseR } = template.userData;
     // turned pieces get a random yaw and tone; knights face the other army, a little unevenly
     const knight = type === 'n';
-    const yaw = (sideOf(color) > 0 ? 0 : Math.PI) + (knight ? (Math.random() - 0.5) * 0.14 : Math.random() * Math.PI * 2);
+    const yaw = (sideOf(color) > 0 ? 0 : Math.PI) + (knight || type === 'k' ? (Math.random() - 0.5) * 0.14 : Math.random() * Math.PI * 2); // a king's cross stands square
     mesh.material = mesh.material.clone();
     mesh.material.color.setRGB(1, 0.985 + Math.random() * 0.03, 0.97 + Math.random() * 0.06).multiplyScalar(0.93 + Math.random() * 0.11);
-    mesh.material.clearcoatRoughness = 0.12 + Math.random() * 0.1;
+    polish(mesh.material, color);
     piecesGroup.add(mesh);
     const man = {
       type, color, mesh, twin: mirrorOf(mesh, 0.24), h, gripY, gripR, baseR, yaw, pos: V(), home: V(), tilt: V(),
@@ -957,10 +1259,13 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     lookingBack = past;
     for (const p of people) {
       stopStrike(p);
+      endRub(p);
+      p.sore = null;
       if (men.some((m) => m.owner === p.mover)) abortHand(p.mover, 1); // a man in the air is put down first
     }
     held = null;
     glides = [];
+    endOffer();
     layOut(board, captured, [...men], false);
     syncMarks();
   }
@@ -993,11 +1298,12 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     }
     for (const p of people) {
       p.lunge = p.brace = 0;
-      p.hurt = p.greet = null;
+      p.hurt = p.greet = p.annoy = p.sore = null;
     }
     kings.length = 0;
     held = lastSelected = null;
     pressPending = null;
+    agreed = false;
     humans.clear();
     idle.reset();
     viewSide = sideOf(nearColor);
@@ -1030,6 +1336,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
 
   /** Drop a hand's queued motion (sounds still happen) and bring its men home quickly. */
   function abortHand(hand, ms = 90, keep = null) {
+    if (hand === hand.person.mover) endRub(hand.person);
     hand.abort();
     hand.follow = null;
     opposite(hand.person).brace = 0; // a slap cut short: nobody stays leaning in for it
@@ -1066,10 +1373,13 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   /** Finish everything now. */
   function settle() {
     for (const p of people) {
+      p.sore = null;
+      p.unpressed = false;
       abortHand(p.mover, 1);
       p.other.abort();
     }
     held = null;
+    offer = null;
     for (const t of timers.splice(0)) t.fn(true);
     for (const g of glides.splice(0)) g.man.pos.copy(g.man.home);
   }
@@ -1100,12 +1410,14 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     const person = personOf(event.side);
     const hand = person.mover;
     const man = map.get(from);
+    person.unpressed = true;
     if (!man) return resolve();
     const quick = held?.man === man || lastSelected === man;
     held = null;
     lastSelected = null;
     ungilde(man);
     stopStrike(opposite(person));
+    endOffer(); // any move answers it, or takes it back
     abortHand(hand, 90, man);
     if (!quick) man.pos.copy(man.home);
 
@@ -1178,10 +1490,12 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     pressPending = event.side;
     playPress(hand, buttonAt(sideOf(event.side)), () => {
       pressPending = null;
+      hand.person.unpressed = false;
       contact('press');
       idle.pressed(event.side);
       resolve();
     }, quick ? 1 : speed, quick);
+    if (offer?.hand === hand) holdOut(offer.person); // the clock is pressed, the offer still stands
   }
 
   function overEvent(result) {
@@ -1199,7 +1513,8 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     }
     idle.over();
     for (const p of people) stopStrike(p);
-    if (reducedMotion) return;
+    endOffer();
+    if (reducedMotion || agreed) return; // agreed: they are shaking hands on it already
     // every finished game ends with a handshake, right hands: the one who resigned offers first,
     // after a mate or a flag the winner does, after a draw both together
     const first = result.reason === 'resign' ? loser : result.winner;
@@ -1208,6 +1523,8 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       const clasp = solveShake(near.rigs.R, far.rigs.R);
       [near, far].forEach((p, i) => {
         p.endGesture();
+        endRub(p); // the handshake would queue behind it, and one person would shake empty air
+        if (p.sore) p.sore.rubbed = true;
         // in your own eyes your back stays where it is, since your head is the camera
         playHandshake(p.hands.R, clasp[i], first && p !== personOf(first) ? 250 : 0, mode === 'fpp' && p === viewer() ? 0.1 : p === near ? 0.5 : 0.9);
         p.greet = { t: 0, face: (out) => worldPos(opposite(p).head, out) };
@@ -1215,6 +1532,81 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       });
       idle.hold(4);
     });
+  }
+
+  // ---- a draw offered: the hand goes out and waits. Nothing here holds the game up
+  let offer = null; // { person, hand }
+  let agreed = false; // the handshake of the agreement has been given, so the game's end adds none
+  const sideOfPerson = (p) => (p === near ? nearColor : other(nearColor));
+  const claspOf = (p) => solveShake(near.rigs.R, far.rigs.R)[p === near ? 0 : 1];
+  // in your own eyes your back stays where it is, since your head is the camera
+  const leanFor = (p, lean) => (mode === 'fpp' && p === viewer() ? 0.1 : lean);
+  // above the men, short of the middle and out to the offerer's own right, so the board stays readable
+  // your own hand is held lower and further out, past the board's edge as your eyes see it
+  const offerAt = (p) => {
+    const [x, y, z] = mode === 'fpp' && p === viewer() ? [0.3, 0.91, 0.18] : [0.21, 0.95, 0.14];
+    return V(-x * p.fwd.z, y, -z * p.fwd.z);
+  };
+  const holdOut = (p) => playOffer(p.hands.R, claspOf(p), offerAt(p), leanFor(p, 0.4));
+
+  function offerHand(side) {
+    const p = personOf(side);
+    offer = { person: p, hand: p.hands.R };
+    holdOut(p);
+  }
+
+  /** The offer is over: that hand goes home, unless something else takes it first. */
+  function endOffer() {
+    if (!offer) return;
+    offer.hand.abort();
+    playHome(offer.hand);
+    offer = null;
+  }
+
+  /** Returns the ms until a swat lands (for a voice that leads it), else 0. */
+  function answerHand(how, { swat = true } = {}) {
+    if (how === 'accept') return shakeOn(offer?.person), 0;
+    if (how !== 'decline' || !offer) return endOffer(), 0;
+    const { person, hand } = offer;
+    const by = opposite(person);
+    offer = null;
+    const theirs = by.hands[by.right.x * hand.wrist.x > 0 ? 'R' : 'L']; // their hand on that side of the board
+    if (!swat || reducedMotion || person.entry.photo || by.entry.photo || kings.length || theirs.follow || theirs.queue.length) {
+      by.annoy = { t: 0, shake: true };
+      hand.abort();
+      playHome(hand);
+      return 0;
+    }
+    // answered at once, the swat waits for the hand it is meant for to arrive
+    const left = hand.queue.reduce((ms, s) => ms + (Number.isFinite(s.dur) ? s.dur - (s.t || 0) : 0), 0);
+    const point = offerAt(person).addScaledVector(claspOf(person).dir, 0.075); // the middle of the offered hand
+    const home = () => { hand.abort(); playHome(hand); };
+    by.annoy = { t: -0.29 - Math.max(0, left - 200) / 1000 }; // eyes on the offerer from the start, the face on contact
+    playSwat(theirs, point, () => {
+      by.annoy = { t: 0 };
+      const s = nearColor === 'w' ? 1 : -1;
+      view.onContact({ kind: 'swat', side: sideOfPerson(by), position: { x: s * point.x, y: point.y, z: s * point.z } });
+      hand.abort();
+      playPushed(hand);
+    }, home, leanFor(by, 0.45), Math.max(0, left - 200));
+    return 290 + Math.max(0, left - 200);
+  }
+
+  /** Accepted: both take hands from wherever they are, and the game's end does not repeat it. */
+  function shakeOn(offerer) {
+    offer = null;
+    if (reducedMotion) { for (const p of people) { p.hands.R.abort(); playHome(p.hands.R); } return; }
+    agreed = true;
+    const clasp = solveShake(near.rigs.R, far.rigs.R);
+    [near, far].forEach((p, i) => {
+      if (held?.hand === p.hands.R) held = null;
+      abortHand(p.hands.R);
+      p.endGesture();
+      playHandshake(p.hands.R, clasp[i], 0, leanFor(p, p === near ? 0.5 : 0.9), p === offerer ? 0 : 0.13);
+      p.greet = { t: 0, face: (out) => worldPos(opposite(p).head, out) };
+      p.mood.head = 0;
+    });
+    idle.hold(4);
   }
 
   // ---- play-fighting: a slap across the table. Nothing here touches the game
@@ -1237,17 +1629,19 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
 
   function antic(side, kind) {
     const p = personOf(side), to = opposite(p);
-    if (kind !== 'slap' || p.entry.photo || to.entry.photo) return false;
-    if (kings.length || pressPending === side || held?.hand.person === p || seatT < 1) return false;
-    if (p.mover.busy || p.other.busy || to.mover.queue[0]?.strike) return false;
+    if ((kind !== 'slap' && kind !== 'punch') || p.entry.photo || to.entry.photo) return false;
+    if (offer || kings.length || pressPending === side || held?.hand.person === p || seatT < 1) return false;
+    if ((p.mover.busy && !p.mover.queue[0]?.rub) || p.other.busy || to.mover.queue[0]?.strike) return false;
+    endRub(p);
+    endRub(to); // the other hand is on its way to that cheek
+    p.endGesture(0.2); // a bowed thinking pose plus the lean of a swing puts the head in the pieces
+    to.endGesture(0.2);
     p.mover.hover = null;
     // the viewer's face is the camera: the palm stops short of the eye, to one side, so it is a flash
     const first = mode === 'fpp' && to === viewer() && cam.look.top < 0.5;
     const own = mode === 'fpp' && p === viewer() && cam.look.top < 0.5;
     const eye = V(), shoulder = V();
-    // as far as the striker's shoulder gets once leant in
-    const leant = worldPos(p.mover.rig.upper, V()).addScaledVector(p.fwd, 0.3), span = p.mover.rig.a + p.mover.rig.b + 0.13;
-    const point = V(), normal = V(), x = V(), y = V(), z = V();
+    const point = V(), normal = V(), fingers = V(), x = V(), y = V(), z = V();
     const target = () => {
       if (first) {
         camera.updateMatrixWorld();
@@ -1255,25 +1649,34 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
         const clock = x.x > 0 ? 1 : -1; // which side of the screen the swinging hand comes from
         // your eye is out of reach: the hand comes to a spot in your picture, as near you as the arm goes
         camera.getWorldPosition(eye);
-        const ray = point.set(0.42 * clock, 0.2, 0.5).unproject(camera).sub(eye).normalize().clone();
-        let near = 0.2, far = 1.2;
-        for (let i = 0; i < 12; i++) {
-          const mid = (near + far) / 2;
-          if (point.copy(eye).addScaledVector(ray, mid).distanceTo(leant) > span) near = mid; else far = mid;
-        }
-        point.copy(eye).addScaledVector(ray, far);
+        const ray = point.set(...(kind === 'punch' ? [0.14 * clock, 0.04] : [0.34 * clock, 0.12]), 0.5).unproject(camera).sub(eye).normalize().clone();
+        // the open palm comes at you, fingers up
+        normal.copy(z).negate().addScaledVector(x, 0.35 * clock).normalize();
+        fingers.copy(y).addScaledVector(z, 0.35).addScaledVector(x, -0.45 * clock);
+        // on that line of sight, the nearest point the leant-in arm gets to with the elbow still a little bent
+        const span = (p.mover.rig.a + p.mover.rig.b) * 0.92 + 0.04, to = V().copy(p.mover.shoulder ?? eye).sub(eye), along = to.dot(ray);
+        const short = Math.sqrt(Math.max(0, span * span - to.lengthSq() + along * along));
+        point.copy(eye).addScaledVector(ray, clamp(along - short, 0.3, 1.2));
       } else {
         to.head.updateWorldMatrix(true, false);
         point.copy(to.cheek.at).applyMatrix4(to.head.matrixWorld);
         normal.copy(to.cheek.out).applyQuaternion(to.head.getWorldQuaternion(facing));
-        // a finger's width short (a longer arm has a larger hand): sound and flinch sell the rest
+        // the palm's skin on the skin (a longer arm has a larger hand), a little toward the ear and low
+        // enough that no finger reaches an eye; the fingers lie back toward the ear
         const hand = p.mover.rig;
-        point.addScaledVector(normal, 0.016 + Math.max(0, hand.a + hand.b - 0.49) * 0.2).addScaledVector(to.fwd, 0.012);
+        point.addScaledVector(normal, 0.022 + Math.max(0, hand.a + hand.b - 0.49) * 0.08).addScaledVector(to.fwd, kind === 'punch' ? -0.056 : -0.022);
+        point.y += kind === 'punch' ? 0.012 : 0.008; // a fist is compact: high on the cheek, clear of the mouth
+        fingers.copy(p.fwd).setY(own ? 1.0 : 0.14);
+        if (!own) fingers.applyQuaternion(facing.multiply(to.cheek.turn)); // level with a face that is bowed or tilted
         if (own) {
           // your eyes cannot judge depth across the table: the palm covers the cheek along your line
           // of sight, where your arm ends comfortably, so the back stays put and nothing stretches
           camera.getWorldPosition(eye);
-          worldPos(hand.upper, shoulder);
+          shoulder.copy(p.mover.shoulder ?? eye);
+          // your fist is aimed at the skin you see, a little in from the edge of the face, not a palm's depth proud of it
+          if (kind === 'punch') point.copy(to.cheek.at).applyMatrix4(to.head.matrixWorld).addScaledVector(to.fwd, 0.015);
+          else point.addScaledVector(to.fwd, -0.026).y -= 0.036; // your open hand is only seen: it keeps its own line
+          if (kind !== 'punch') point.y -= 0.01; // your open hand ends this near your eye: aimed low, its finger tips stay in the picture
           const reach = (hand.a + hand.b) * 0.9 + 0.07, far = point.clone(); // short of straight: the elbow hangs
           let lo = 0, hi = 1;
           for (let i = 0; i < 8; i++) {
@@ -1283,7 +1686,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           point.lerpVectors(eye, far, lo);
         }
       }
-      return { point, normal };
+      return { point, normal, fingers };
     };
     // your own swing is drawn in your picture, so wind-up and follow-through read at any window shape
     const screen = own ? (nx, ny, far) => {
@@ -1291,22 +1694,82 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       const from = camera.getWorldPosition(V()), sign = camera.matrixWorld.elements[0] * p.right.x * (p.mover.S === 'R' ? 1 : -1) > 0 ? 1 : -1;
       return V(nx * sign, ny, 0.5).unproject(camera).sub(from).setLength(far).add(from);
     } : null;
-    playSlap(p.mover, target, () => landed(p, to, side), { short: reducedMotion, lunge: own ? 0 : 1, screen });
+    // two women are the shortest reach across the table: both come further in, or the hand stops 18 cm short
+    const short = !first && !own && p.entry.voice === 'f' && to.entry.voice === 'f';
+    playSlap(p.mover, target, () => landed(p, to, side, kind, own), { short: reducedMotion, lunge: own ? 0 : short ? 1.2 : 1, screen, punch: kind === 'punch' });
     // leans in to meet it, seated; not for your own swing, which only has to cover the cheek in your picture
-    if (!reducedMotion && !first && !own) to.brace = 0.5;
+    if (!reducedMotion && !first && !own) to.brace = short ? 2 : 0.85;
     return true;
   }
 
-  function landed(p, to, side) {
+  function landed(p, to, side, kind, own) {
     const at = to.head.getWorldPosition(V());
     const s = nearColor === 'w' ? 1 : -1;
-    view.onContact({ kind: 'slap', side, position: { x: s * at.x, y: at.y, z: s * at.z } });
+    view.onContact({ kind, side, position: { x: s * at.x, y: at.y, z: s * at.z } });
     to.hurt = { t: 0 };
     to.brace = 0;
+    endRub(to);
+    // where the blow has put the hand, read at the instant of contact: by the time it is drawn it has moved on
+    const { rig, wrist, gave, quat } = p.mover, q = new THREE.Quaternion().copy(gave ?? facing.identity()).multiply(quat);
+    let over = rig.knuckle.clone().applyQuaternion(q).add(wrist), along = rig.fLocal.clone().applyQuaternion(q);
+    to.head.updateWorldMatrix(true, false);
+    if (own) { // your hand is drawn well short of the face: the print lies level on the cheek it covers, as a hand does from the side
+      if (kind === 'slap') over = to.cheek.at.clone().applyMatrix4(to.head.matrixWorld).addScaledVector(to.fwd, 0.012);
+      along = to.fwd.clone().negate().setY(0.14).applyQuaternion(to.head.getWorldQuaternion(facing).multiply(to.cheek.turn));
+    }
+    markCheek(to, kind, struckPoint(to, over, own ? camera.getWorldPosition(V()) : null), along);
+    to.sting(kind);
+    if (kind === 'punch') to.soreU.soreAmp.value.x = 0; // the print goes under the fist, not a frame later
     // the one time the camera moves for something others do: not on your own move, not from above,
     // not while a pointer is down
     const mine = viewSide > 0 ? nearColor : other(nearColor);
     if (mode === 'fpp' && to === viewer() && toMove !== mine && !reducedMotion && cam.look.topTo === 0 && cam.look.top < 0.01 && !pointers && !cam.frozen()) cam.nudge();
+  }
+
+  // ---- the sore cheek
+  /** The game wants that hand: off the cheek, and no second rub. */
+  function endRub(p) {
+    if (!p.mover.queue[0]?.rub) return;
+    p.mover.queue.length = 0;
+    if (p.sore) p.sore.hold = Math.min(p.sore.hold, Math.max(STING[p.sore.kind], p.sore.t + 0.3));
+  }
+
+  // where the skin is now; read before the frame's poses, while the head still stands as it was last seen
+  function touch(p, own) {
+    if (own) { // your own cheek is out of sight: the hand only comes as far as the edge of your picture
+      camera.updateMatrixWorld();
+      const eye = camera.getWorldPosition(V()), side = camera.matrixWorld.elements[0] > 0 ? 1 : -1;
+      p.touch.at.set(0.95 * side, -0.55, 0.5).unproject(camera).sub(eye).setLength(0.3).add(eye);
+      camera.getWorldDirection(p.touch.out);
+      return;
+    }
+    p.head.updateWorldMatrix(true, false);
+    p.touch.at.copy(p.cheek.at).applyMatrix4(p.head.matrixWorld);
+    p.touch.out.copy(p.cheek.out).applyQuaternion(p.head.getWorldQuaternion(facing));
+  }
+
+  /** Each frame: show the marks, and once their hand is free let the struck one rub the cheek. */
+  function soreness() {
+    for (const p of people) {
+      const now = p.marks();
+      p.soreU.soreAmp.value.x = now.slap;
+      p.soreU.soreAmp.value.y = now.punch;
+      const s = p.sore, color = p === near ? nearColor : other(nearColor);
+      const first = mode === 'fpp' && p === viewer() && cam.look.top < 0.5; // your own hand, in your own eyes
+      if (s) touch(p, first);
+      if (!s || s.rubbed || reducedMotion || offer || agreed || kings.length || seatT < 1) continue;
+      const thinking = toMove === color;
+      if (s.t < (thinking ? STING.thinking : STING.waiting) || s.t > Math.min(STING.latest, s.hold)) continue; // a fading mark stays fading
+      // a move is made and pressed first; on your own turn your hand stays out of your way
+      // (a phone held upright has no edge to spare: your own hand would cross the board)
+      if (p.unpressed || pressPending === color || (first && (thinking || portrait())) || p.mover.busy || p.other.busy || held?.hand.person === p) continue;
+      s.rubbed = true;
+      const contact = first ? 0.5 : Math.min(STING.rub, STING.end - STING.up - s.t);
+      s.hold = Math.max(s.hold, s.t + STING.up + contact);
+      p.mover.hover = null;
+      p.endGesture(0.3);
+      playRub(p.mover, () => p.touch, contact);
+    }
   }
 
   // ---- the hand that follows the pointer
@@ -1331,6 +1794,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     const hand = personOf(man.color).mover;
     ungilde(man);
     stopStrike(opposite(hand.person));
+    if (offer?.hand === hand) offer = null; // straight from the offer to the man
     abortHand(hand, 90, man);
     humans.add(man.color);
     lastSelected = man;
@@ -1450,12 +1914,14 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           const color = p === near ? nearColor : other(nearColor);
           if (p.mood.head === 0 && p.mood.lean >= 0) p.mood.lean = low[color] ? 9 : think === color && thinkFor > 2 ? 4 : 0;
           const opponent = p === (viewSide > 0 ? far : near);
-          const busy = people.find((q) => q !== p && (q.mover.queue.length || q.mover.follow)) || (p.mover.queue.length ? p : null);
+          const rubbing = (q) => q.mover.queue[0]?.rub;
+          const busy = people.find((q) => q !== p && (q.mover.queue.length || q.mover.follow) && !rubbing(q)) || (p.mover.queue.length && !rubbing(p) ? p : null);
           const foe = opposite(p);
           if (held) p.lookAt.copy(held.man.pos);
           // whoever swings and whoever is swung at keep their eyes on each other, as does the offended
-          else if (p.mover.queue[0]?.strike || foe.mover.queue[0]?.strike || p.hurt?.t > 0.22) worldPos(foe.head, p.lookAt);
+          else if (p.mover.queue[0]?.strike || foe.mover.queue[0]?.strike || p.hurt?.t > 0.22 || p.annoy || foe.annoy || rubbing(p)) worldPos(foe.head, p.lookAt);
           else if (busy) p.lookAt.copy(busy.mover.wrist).setY(TOP);
+          else if (p.sore && p.sore.t % 2.6 < 1.6) worldPos(foe.head, p.lookAt); // glances away, glares back
           else if (watching && watchFor > 0) p.lookAt.copy(watching.pos).setY(TOP);
           else if (opponent) {
             // board, board, board, then a look at whoever sits across
@@ -1473,7 +1939,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
         if (think) {
           thinkFor += dt;
           const p = personOf(think);
-          if (thinkFor > nextGesture && !p.mover.busy && (p !== (viewSide > 0 ? near : far) || mode === 'spectator')) {
+          if (thinkFor > nextGesture && !p.sore && !p.mover.busy && !p.other.busy && !opposite(p).mover.queue[0]?.strike && (p !== (viewSide > 0 ? near : far) || mode === 'spectator')) {
             p.play('think');
             nextGesture = thinkFor + 16 + Math.random() * 8;
           }
@@ -1503,7 +1969,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     const glance = { yaw: spring(0, 14, 0.86), pitch: spring(0, 14, 0.86), until: 0, at: null };
     const focus = spring(1.3, 13, 1), range = spring(0.55, 13, 1);
     const look = { yaw: 0, pitch: 0, vy: 0, vp: 0, zoom: 1, holding: false, since: 9, top: 0, topTo: 0 };
-    let time = 0;
+    let time = 0, lens = 60; // the seated lens, zoomed: the pointer's speed goes by it at any height
     const base = { eye: V(), yaw: 0, pitch: 0, fov: 60 }, above = { eye: V(), yaw: 0, pitch: 0, fov: 60 };
     const e1 = new THREE.Euler(0, 0, 0, 'YXZ');
     const q1 = new THREE.Quaternion(), pivot = V(), offset = V(), probe = V(), target = V();
@@ -1574,7 +2040,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
         glance.scale = null;
       },
       drag(dx, dy) {
-        const k = rad(camera.fov) / size.h; // the view follows the pointer one to one
+        const k = rad(lens) / size.h; // the view follows the pointer one to one
         look.holding = true;
         look.since = 0;
         look.yaw = clamp(look.yaw + dx * k, -rad(45), rad(45));
@@ -1653,13 +2119,17 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           gliding2.fov = a.fov + (base.fov - a.fov) * e;
           b = gliding2;
         }
+        const seatFov = b.fov;
         if (look.top > 0.0005) {
           const e = minJerk(look.top);
-          const tan = Math.tan(rad(b.fov) / 2) * Math.min(1, size.w / size.h);
-          above.eye.set(b.eye.x * 0.03, TOP + 0.32 / tan, b.eye.z * 0.03).sub(b.eye).multiplyScalar(e).add(b.eye);
+          // the lens narrows as the head goes up, so the board stays as large as it was; the eye sits
+          // just far enough back of its middle to look at it at 88 degrees
+          const fov = (2 * Math.atan(0.32 / TOP_EYE / Math.min(1, size.w / size.h)) * 180) / Math.PI;
+          const back = TOP_EYE * Math.tan(rad(2));
+          above.eye.set(Math.sin(b.yaw) * back, TOP + TOP_EYE, Math.cos(b.yaw) * back).sub(b.eye).multiplyScalar(e).add(b.eye);
           above.yaw = b.yaw;
           above.pitch = b.pitch + (-rad(88) - b.pitch) * e;
-          above.fov = b.fov;
+          above.fov = b.fov + (fov - b.fov) * e;
           b = above;
         }
         // breathing and a slow, never repeating drift of posture: under 2 mm and 0.15 degrees
@@ -1677,7 +2147,9 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
           camera.quaternion.premultiply(q1.setFromAxisAngle(UP, viewSide * rad(1.2) * k));
           camera.position.x -= 0.006 * k;
         }
-        camera.fov = Math.max(Math.min(40, b.fov), b.fov * look.zoom);
+        lens = Math.max(Math.min(40, seatFov), seatFov * look.zoom);
+        // zoom magnifies by the same amount whatever the lens: by the tangents, not the angles
+        camera.fov = (2 * Math.atan(Math.tan(rad(b.fov) / 2) * (Math.tan(rad(lens) / 2) / Math.tan(rad(seatFov) / 2)))) / rad(1);
         camera.updateProjectionMatrix();
         // refocus like eyes: onto the face when looking up, onto the board whenever hands are on it
         const up = glance.pitch.to > rad(1.5) || look.pitch > rad(5);
@@ -1879,13 +2351,16 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       const own = p === mine && mode === 'fpp' && seatT >= 1;
       // in your own eyes the shoulders stay back and the arm does the reaching
       p.bend = own ? 0.4 : 1;
+      p.own = own;
       p.maxStretch = own ? 1.7 : 1.35;
       p.sprawl(!own); // the one you look at rests both hands beside the board
       if (!own && mode === 'fpp') {
         const z = p === near ? 1 : -1;
         worldPos((p === near ? near : far).head, faceLight.target.position);
         // from the side and a little forward: shape for a nose and a cheek, without a hard edge down the chin
-        faceLight.position.set(-0.8 * z, faceLight.target.position.y + 0.05, faceLight.target.position.z + z * 0.25);
+        // a polished face takes it nearer the front, so no edge runs down the lips and neck
+        const [side, ahead] = p.entry.face ? [0.6, 0.55] : [0.8, 0.25];
+        faceLight.position.set(-side * z, faceLight.target.position.y + 0.05, faceLight.target.position.z + z * ahead);
         faceLight.target.updateMatrixWorld();
         // the catchlight rides just above the iris, on the side the face light comes from
         const e = camera.matrixWorld.elements;
@@ -1895,16 +2370,22 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       }
       const u = holes.get(p);
       // a swung arm shows more of its sleeve, so the faded end moves up to the shoulder
-      u.uCut.value = own ? 0.1 - 0.07 * (p.mover.queue[0]?.strike ? p.mover.align : 0) : 0;
       // your own arm thins whenever it has left its rest, except to shake hands; the other player's stays solid
       const away = (h) => h.hover || h.wrist.distanceToSquared(h.restWrist) > 0.0009;
       const working = own && (held?.hand.person === p || (![p.mover, p.other].some((h) => h.queue.some((q) => q.solid)) && (p.mover.queue.length > 0 || away(p.mover) || away(p.other))));
       u.uSolid.value = clamp(u.uSolid.value + (held?.hand.person === p ? dt : -dt) / 0.08, 0, 1);
       u.uFade.value = clamp(u.uFade.value + (working ? dt : -dt) / 0.08, 0, 1);
       under.get(p).visible = own;
-      if (!own) continue;
+      if (!own) { u.uCut.value.set(0, 0); continue; }
+      // broad shoulders sit inside your own picture at rest, so a resting arm of theirs starts further down
+      // (`cut`, metres down the arm from the shoulder). An arm at work keeps its sleeve, and a swung one shows more of it
+      for (const [i, h] of [p.hands.R, p.hands.L].entries()) {
+        const busy = h.queue.length > 0 || away(h) || held?.hand === h;
+        const goal = h.queue[0]?.home ? 0.2 : h.queue[0]?.strike || h.queue[0]?.shake || h.queue[0]?.rub ? -0.06 : busy ? 0.1 : p.entry.cut ?? 0.1;
+        const now = u.uCut.value.getComponent(i);
+        u.uCut.value.setComponent(i, now ? now + clamp(goal - now, -0.7 * dt, 2.5 * dt) : goal); // the shoulder leaves fast
+      }
       camera.updateMatrixWorld();
-      ['R', 'L'].forEach((S, i) => worldPos(p.rigs[S].upper, u.uShoulder.value[i]).applyMatrix4(camera.matrixWorldInverse));
       if (held?.hand.person === p) {
         gripAt.copy(held.man.pos).y += held.man.gripY;
       }
@@ -1933,12 +2414,13 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       // flat overlays and the photograph are not surfaces that occlude, and hair cards would
       // count as solid plates (this pass ignores their transparency)
       const hide = ao._overrideVisibility.bind(ao), show = ao._restoreVisibility.bind(ao);
-      const flats = [room, mirrored, clockShade, decals, marksGroup, catcher, ...floorShade, ...under.values(), ...shells, ...people.map((p) => p.parts.hair).filter(Boolean)];
+      // read at each frame: the people in the seats can change
+      const flats = () => [room, mirrored, clockShade, decals, marksGroup, catcher, ...floorShade, ...under.values(), ...people.flatMap((p) => [...p.shells, p.parts.hair]).filter(Boolean)];
       let were = [];
       ao._overrideVisibility = () => {
         hide();
         // a see-through arm must not darken the board behind it
-        const all = [...flats, ...people.filter((p) => holes.get(p).uFade.value > 0.02).map((p) => p.parts.arms)];
+        const all = [...flats(), ...people.filter((p) => holes.get(p).uFade.value > 0.02).map((p) => p.parts.arms)];
         were = all.map((o) => [o, o.visible]);
         for (const o of all) o.visible = false;
       };
@@ -2064,7 +2546,9 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       g.man.tilt.set(0, 0, 0);
       if (g.t >= 1) glides.splice(i, 1);
     }
+    if (stillness.length && handsIdle()) stillness.splice(0).forEach((done) => done());
     idle.update(dt);
+    soreness();
     for (const p of people) p.update(dt, now);
     placePieces(dt);
     dip(dt);
@@ -2087,6 +2571,12 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
       focusPass.uniforms.focus.value = cam.springs.focus.x;
       focusPass.uniforms.range.value = cam.springs.range.x;
       finish.uniforms.time.value = (now % 977) / 977;
+      const blow = !reducedMotion && mode === 'fpp' && viewer().hurt;
+      finish.uniforms.smear.value = blow && blow.t < 0.14 ? 0.006 * (1 - blow.t / 0.14) : 0;
+      // a warm flush on the side of the screen that was hit
+      const sting = mode === 'fpp' && viewer().sore;
+      finish.uniforms.flush.value.x = sting ? smooth(0, 0.12, sting.t) * (1 - smooth(0.5, 1.6, sting.t)) : 0;
+      if (sting) finish.uniforms.flush.value.y = camera.matrixWorld.elements[0] > 0 ? 1 : -1;
     }
     // breathing alone does not need a new shadow map sixty times a second
     renderer.shadowMap.needsUpdate = !quiet() || (ticks++ & 1) === 0;
@@ -2168,7 +2658,10 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
     thinking: (color, on) => idle.thinking(color, on),
     lowTime: (color, on) => idle.low(color, on),
     setPlace,
+    setPeople,
     antic,
+    offerHand,
+    answerHand,
     frame,
     resize,
     info: () => ({ tier: level, fps, dpr: renderer.getPixelRatio(), ...stats }),
@@ -2189,7 +2682,9 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
 
   // for tools/view.html: measured reach, grip and camera
   view.debug = {
-    holes, under, THREE, scene, camera, renderer, near, far, people, map, orbit, room, squareAt, cam,
+    holes, under, THREE, scene, camera, renderer, people, map, orbit, room, squareAt, cam,
+    get near() { return near; },
+    get far() { return far; },
     lights: [key, rim, soft],
     get men() { return men; },
     get held() { return held; },
@@ -2235,15 +2730,7 @@ export default async function createView(canvas, { tier, reducedMotion = false, 
   });
   const warm = ['wK', 'bK', 'wQ', 'bQ'].map((n) => { const m = parts[n].clone(); scene.add(m); return m; });
   arrows.add(arrow('g1', 'f3'), arrow('g1', 'f3', lastInk));
-  for (const p of people) {
-    for (const action of Object.values(p.actions)) {
-      action.play();
-      for (let t = 0; t < 8; t++) p.mixer.update(0.4);
-      action.stop();
-    }
-    p.base.reset().play();
-    p.update(1 / 60, 0);
-  }
+  for (const p of people) warmUp(p);
   await renderer.compileAsync(scene, camera);
   camera.position.set(0, SEAT.eyeY, SEAT.eyeZ);
   camera.lookAt(0, TOP, 0);

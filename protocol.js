@@ -1,5 +1,7 @@
 // Online play: message checks, sync and rulings. The host is the arbiter.
 // Each side sends the time it has left, never timestamps, so the two clocks need no common base.
+import { createAntics } from './antics.js';
+import { PEOPLE } from './catalog.js';
 import { createGame } from './game.js';
 
 const TICK_MS = 100;
@@ -8,6 +10,7 @@ const SILENT_MS = 6000;
 const GRACE_MS = 60000;
 const CLAIM_GAP_MS = 50000; // a host page gone this long believes the guest's claim of the game
 const CLOCK_DRIFT_MS = 3000;
+const HIT_GAP_MS = 3000; // the most often a strike by one side is shown from the wire
 const MAX_TEXT = 16384;
 const other = (side) => (side === 'w' ? 'b' : 'w');
 
@@ -21,6 +24,8 @@ const winner = oneOf('w', 'b', null);
 const bool = oneOf(true, false);
 const square = match(/^[a-h][1-8]$/);
 const reason = match(/^[a-z]{1,20}$/);
+const id = match(/^[a-z0-9_]{1,24}$/);
+const personOf = (who) => PEOPLE.find((person) => person.id === who);
 const shape = (required, optional = {}) => (o) =>
   o !== null && typeof o === 'object' && !Array.isArray(o) &&
   Object.keys(o).every((k) => Object.hasOwn(required, k) || Object.hasOwn(optional, k)) &&
@@ -64,9 +69,14 @@ const MESSAGES = {
   state: message({ state: snapshot, ack: count, hostSide: side }),
   ping: message({ id: count }),
   pong: message({ id: count }),
+  // who sits there and whether slaps are on. A message of its own: a page
+  // that does not know it counts it as one bad one and plays on, where a new field would lock it out.
+  look: message({ who: id }, { antics: bool }),
+  // `seen` is the last ping received, so one held up on the way is known by its age
+  antic: message({ kind: oneOf('slap', 'punch'), seen: count }, { side }),
 };
 // These carry the current sequence number (or none) instead of taking the next one.
-const UNNUMBERED = new Set(['hello', 'welcome', 'full', 'ping', 'pong']);
+const UNNUMBERED = new Set(['hello', 'welcome', 'full', 'ping', 'pong', 'look', 'antic']);
 
 export function parse(text) {
   if (typeof text !== 'string' || text.length > MAX_TEXT) return null;
@@ -82,7 +92,8 @@ export const createHost = (options) => endpoint('host', options);
 export const createGuest = (options) => endpoint('guest', options);
 
 // `restore` is what snapshot() returned before a refresh. `wall` is time that survives one.
-function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.now, timers, onUpdate = () => {}, restore }) {
+// `look` is {who, antics} for the person at this device; without it neither is ever sent.
+function endpoint(role, { transport, terms, token: guestToken, look, now, wall = Date.now, timers, onUpdate = () => {}, restore }) {
   const { setTimeout, clearTimeout } = timers;
   const host = role === 'host';
   const saved = restore?.role === role ? restore : null;
@@ -115,6 +126,14 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
   let pingId = 0;
   const pings = new Map();
   let rtts = [];
+  let mine = look ? { who: look.who, antics: look.antics === true } : null;
+  let theirs = null; // {who, antics}: kept over a lost link, so the face does not change back
+  let heard = false; // they have sent theirs on this link, so they can take ours, and strikes
+  let changed = false; // their face has changed once on this link
+  let handOut = false; // a hand is held out for a draw on this screen
+  let peerPing = 0;
+  const rules = createAntics({ now, random: Math.random });
+  const struck = { w: -Infinity, b: -Infinity }; // guest: when each side last struck
   let out = [];
   let moved = false; // the board changed without a move event
   let lastKey = '';
@@ -157,9 +176,43 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
   };
   function ping() {
     lastPing = now();
-    if (pings.size > 10) pings.clear();
+    if (pings.size >= 10) pings.delete(pings.keys().next().value);
     pings.set(++pingId, lastPing);
     send('ping', { id: pingId });
+  }
+
+  // ---- the person across the table, and play-fighting. None of it can reach the game.
+
+  function takeLook(m) {
+    if (!mine) return;
+    const first = !heard;
+    heard = true;
+    const who = personOf(m.who)?.id ?? null;
+    let next = first && !(theirs && started()) ? who : theirs.who;
+    // later on only one correction before the start, so nobody can keep the other side loading people
+    if (first) changed = false;
+    else if (who !== next && !changed && !started()) {
+      next = who;
+      changed = true;
+    }
+    const antics = m.antics === true;
+    const news = first || next !== theirs.who || antics !== theirs.antics;
+    theirs = { who: next, antics };
+    if (news) out.push({ type: 'look' });
+    if (host && first) send('look', mine); // only ever in answer
+  }
+
+  const live = () => connected && !failed && !ruling && !game.peek().result && ['think', 'press'].includes(game.peek().phase);
+  // both want it, and neither face was made from a photo
+  const fair = () => heard && theirs.antics && mine.antics && [mine.who, theirs.who].every((who) => personOf(who)?.photo === false);
+  const late = (m) => !pings.has(m.seen) || now() - pings.get(m.seen) >= SILENT_MS;
+
+  // Host: the one judge of a strike, its own included.
+  function strike(striker, kind) {
+    if (handOut || !live() || !fair() || !rules.strike(striker, kind, { live: true, on: true, peerOn: true, photo: false, mode: 'host' }).ok) return false;
+    send('antic', { kind, side: striker, seen: peerPing });
+    out.push({ type: 'antic', side: striker, kind });
+    return true;
   }
 
   function newMatch(number, color) {
@@ -261,6 +314,13 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
         if (started() || connected) return send('full', {}, link ?? transport);
         ready = false;
       }
+      // somebody new in an empty seat brings their own face, or none
+      if (m.token !== token && theirs) {
+        theirs = null;
+        out.push({ type: 'look' });
+      }
+      heard = false;
+      peerPing = 0;
       token = m.token;
       link?.accept();
       lastIn = link ? m.seq : Math.max(lastIn, m.seq);
@@ -283,7 +343,16 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
       wishAgain();
     }
     lastRx = t;
-    if (m.t === 'ping') return send('pong', { id: m.id });
+    if (m.t === 'ping') {
+      peerPing = m.id;
+      return send('pong', { id: m.id });
+    }
+    if (m.t === 'look') return takeLook(m);
+    if (m.t === 'antic') {
+      // the side is the connection's: a message that names one is not a guest's
+      if (m.side === undefined && m.game === gameNo && !late(m)) strike(other(hostSide), m.kind);
+      return;
+    }
     if (m.t === 'pong') {
       if (pings.has(m.id)) rtts = [...rtts.slice(-4), t - pings.get(m.id)];
       game.setGrace(other(hostSide), allowance());
@@ -355,7 +424,10 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
     }
     // traffic is back on the same connection: ask where things stand
     if (!connected && welcomed && m.t !== 'welcome' && (m.t === 'ping' || !awaiting)) sendHello();
-    if (m.t === 'ping') return send('pong', { id: m.id });
+    if (m.t === 'ping') {
+      peerPing = m.id;
+      return send('pong', { id: m.id });
+    }
     if (m.t === 'welcome') {
       if (!awaiting) return;
       awaiting = false;
@@ -368,11 +440,24 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
       }
       welcomed = true;
       back();
+      heard = false;
+      peerPing = 0;
+      if (mine) send('look', mine);
+      ping(); // the host marks its strikes with our latest, so it needs one at once
       if (ready && !started()) send('ready');
       wishAgain();
       return;
     }
-    if (awaiting || m.seq <= lastIn) return;
+    if (awaiting) return;
+    if (m.t === 'look') return takeLook(m);
+    if (m.t === 'antic') {
+      if (m.side && m.game === gameNo && live() && fair() && !late(m) && t - struck[m.side] >= HIT_GAP_MS) {
+        struck[m.side] = t;
+        out.push({ type: 'antic', side: m.side, kind: m.kind });
+      }
+      return;
+    }
+    if (m.seq <= lastIn) return;
     if (m.t === 'state') {
       lastIn = m.seq;
       // older than something we sent: a newer one follows. A finished game is final either way.
@@ -444,6 +529,7 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
       stage,
       ...((host || welcomed) && { seat: seat(), terms: { minutes: control.minutes, inc: control.inc, hostSide } }),
       ...((stage === 'reconnecting' || stage === 'absent') && { graceMs: graceLeft() }),
+      ...(heard && { peerLook: { ...theirs } }),
       ...(text && { message: text }),
     };
   }
@@ -612,6 +698,25 @@ function endpoint(role, { transport, terms, token: guestToken, now, wall = Date.
       flush();
     },
     status,
+    // my own face or setting changed
+    setLook(patch) {
+      if (!mine) return;
+      mine = { ...mine, ...patch };
+      if (heard && connected) send('look', mine);
+    },
+    // the offer outlives the hand (the offerer may move on), so only the screen knows it is out
+    handOut(on) { handOut = on; },
+    // Slap or punch. The host rules on it; both sides then get an 'antic' event.
+    antic(kind) {
+      let ok;
+      if (host) ok = strike(hostSide, kind);
+      else {
+        ok = live() && fair();
+        if (ok) send('antic', { kind, seen: peerPing });
+      }
+      flush();
+      return ok;
+    },
     state(t = now()) {
       const s = game.state(t);
       if (!host && (ruling || (s.result && !confirmed))) return { ...s, phase: 'ruling', result: null, legal: [] };

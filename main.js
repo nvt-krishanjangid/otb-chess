@@ -44,7 +44,7 @@ function write(storage, key, value) {
   } catch { /* private mode or full: the game still plays */ }
 }
 
-const prefs = { opponent: 'bot', side: 'w', minutes: '5', inc: '0', sound: true, autoPress: true, turn: true, spectator: false, place: DEFAULT_PLACE, antics: true, background: true, ...read('localStorage', PREFS) };
+const prefs = { opponent: 'bot', side: 'w', minutes: '5', inc: '0', sound: true, autoPress: true, turn: true, spectator: false, place: DEFAULT_PLACE, antics: true, background: true, near: DEFAULT_PEOPLE.near, far: DEFAULT_PEOPLE.far, ...read('localStorage', PREFS) };
 const savePrefs = () => write('localStorage', PREFS, prefs);
 const linked = idFrom(location.hash);
 const lobbySave = read('sessionStorage', LOBBY);
@@ -57,6 +57,21 @@ const chosenPlace = () => (prefs.opponent === 'link' ? DEFAULT_PLACE : placeId(p
 // what the table shows first: the room of the game that is waiting, else the saved choice
 let bootPlace = online || linked ? DEFAULT_PLACE : saved?.v === 1 ? placeId(saved.place) : chosenPlace();
 audio.setPlace(bootPlace);
+
+const SEATS = ['near', 'far'];
+// an id that is nobody's (a stale or edited save) means today's person for that seat
+const pairOf = (ids) => Object.fromEntries(SEATS.map((seat) => [seat, PEOPLE.some((person) => person.id === ids?.[seat]) ? ids[seat] : DEFAULT_PEOPLE[seat]]));
+const samePair = (a, b) => SEATS.every((seat) => a?.[seat] === b?.[seat]);
+// online the other seat is whoever joins, so only my own face is a choice; this stands there until then
+const defaultFar = (near) => (near === DEFAULT_PEOPLE.far ? DEFAULT_PEOPLE.near : DEFAULT_PEOPLE.far);
+const chosenPeople = () => {
+  const pair = pairOf(prefs);
+  return prefs.opponent === 'link' ? { near: pair.near, far: defaultFar(pair.near) } : pair;
+};
+// whoever follows a link and has picked nobody sits down as somebody other than the usual host
+const picked = () => prefs.picked || prefs.near !== DEFAULT_PEOPLE.near;
+const joinFace = () => (picked() ? pairOf(prefs).near : DEFAULT_PEOPLE.far);
+let bootPeople = online || linked ? DEFAULT_PEOPLE : saved?.v === 1 ? pairOf(saved.people) : chosenPeople();
 
 // ---- small DOM helpers
 
@@ -94,6 +109,7 @@ function card(key, { title, body = '', link, note = '', actions = [] }) {
   text($('card-text'), body);
   text($('card-note'), note);
   $('card-link').hidden = !link;
+  $('card-face').hidden = true;
   $('link').value = link ?? '';
   $('card-actions').replaceChildren(...actions.map(([label, run, primary]) => button(label, run, primary)));
   $('card').hidden = false;
@@ -132,8 +148,9 @@ let intent = 0;
 
 function readiness() {
   const needEngine = prefs.opponent === 'bot';
-  const ready = !!view && !placeLoad && soundReady && (!needEngine || engineReady);
-  const fraction = placeLoad ? placeLoad.fraction : viewProgress * 0.8 + (soundReady ? 0.1 : 0) + (engineReady || !needEngine ? 0.1 : 0);
+  const loads = [placeLoad, peopleLoad].filter(Boolean);
+  const ready = !!view && !loads.length && soundReady && (!needEngine || engineReady);
+  const fraction = loads.length ? Math.min(...loads.map((load) => load.fraction)) : viewProgress * 0.8 + (soundReady ? 0.1 : 0) + (engineReady || !needEngine ? 0.1 : 0);
   $('progress').value = fraction;
   $('progress').hidden = ready;
   $('start').disabled = !ready;
@@ -152,9 +169,17 @@ function onContact(hit) {
   if (hit.kind === 'topple' && S?.mated) return audio.mate();
   const x = hit.position?.x ?? 0;
   const struck = hit.kind === 'slap' || hit.kind === 'punch'; // hit.side is the striker
-  if (struck && !(S?.atTable && !S.over && !S.paused && !S.look && !document.hidden)) return;
+  // online a strike is not the striker's to hold back, so it is heard while looking back too
+  if (struck && !(S?.atTable && !S.over && !S.paused && (!S.look || S.online) && !document.hidden)) return;
+  // a swat brushes an offered hand away: hit.side is the one refusing, heard once a refusal
+  const swat = hit.kind === 'swat';
+  if (swat) {
+    if (!(S?.atTable && !S.over && !S.paused && !S.look && !document.hidden && S.refusal === hit.side)) return;
+    S.refusal = null;
+    say(`${playerName(hit.side)} brushed the hand away`);
+  }
   if (struck) say(`${playerName(hit.side)} landed a ${hit.kind}`);
-  const voice = struck ? personOf(other(hit.side))?.file : undefined;
+  const voice = struck || swat ? personOf(swat ? hit.side : other(hit.side))?.voice : undefined;
   audio.contact({ ...hit, voice, fast: S?.fast, position: { x: S?.viewSide === 'b' ? -x : x } });
 }
 
@@ -167,11 +192,17 @@ const viewReady = (async () => {
   }
   try {
     const { default: createView } = await import(fake ? './tools/fake-view.js' : './scene.js');
-    view = await createView(canvas, {
+    const create = (people) => createView(canvas, {
       reducedMotion,
       place: bootPlace,
-      people: DEFAULT_PEOPLE,
+      people,
       onProgress: (fraction) => { viewProgress = fraction; readiness(); },
+    });
+    // unlike a place, a person who will not load stops the view being made: set the table with today's two
+    view = await create(bootPeople).catch((error) => {
+      if (samePair(bootPeople, DEFAULT_PEOPLE)) throw error;
+      console.warn(error);
+      return create(DEFAULT_PEOPLE);
     });
   } catch (error) {
     console.error(error);
@@ -186,6 +217,7 @@ const viewReady = (async () => {
   showStart();
   viewProgress = 1;
   showPlace(bootPlace); // tells which place is really shown, should the saved one not have loaded
+  showPeople(bootPeople); // and who
   readiness();
   requestAnimationFrame(frame);
   return true;
@@ -197,7 +229,20 @@ let placeShown = null;
 let placeLoad = null; // {id, fraction}
 let placeFailed = null;
 // silence, not total time: the photograph reports no bytes, so this has to outlast it on a slow line
-const PLACE_STALL_MS = 60_000;
+const STALL_MS = 60_000;
+
+// One load to its end, or given up after a minute of silence: `drop` makes the view let go of it and
+// says what is still shown; `progress` answers whether this load is still the one wanted.
+function patiently(load, drop, progress) {
+  let stall, giveUp;
+  const stalled = new Promise((done) => { giveUp = done; });
+  const patience = () => {
+    clearTimeout(stall);
+    stall = setTimeout(() => giveUp(drop()), STALL_MS);
+  };
+  patience();
+  return Promise.race([load((fraction) => { if (progress(fraction)) patience(); }), stalled]).finally(() => clearTimeout(stall));
+}
 
 for (const { id, name, thumb } of PLACES) {
   const tile = document.createElement('label');
@@ -227,28 +272,23 @@ function showPlace(id) {
   if (!view) bootPlace = id; // asked for while the room is still loading
   if (!view || (id === placeShown && !placeLoad)) return Promise.resolve();
   const call = (placeLoad = { id, fraction: 0 });
-  let stall, giveUp;
-  const stalled = new Promise((done) => { giveUp = done; });
-  const patience = () => {
-    clearTimeout(stall);
-    stall = setTimeout(() => {
-      // asking for the place on screen makes the view drop the load it was waiting for
-      if (placeLoad === call) view.setPlace(placeShown ?? DEFAULT_PLACE);
-      giveUp(placeShown ?? DEFAULT_PLACE);
-    }, PLACE_STALL_MS);
-  };
-  const progress = (fraction) => {
-    if (placeLoad !== call) return;
-    patience();
-    call.fraction = fraction;
-    paintPlaces();
-    readiness();
-  };
   paintPlaces();
   readiness();
-  patience();
-  return Promise.race([view.setPlace(id, progress), stalled]).then((shown) => {
-    clearTimeout(stall);
+  return patiently(
+    (progress) => view.setPlace(id, progress),
+    () => {
+      // asking for the place on screen makes the view drop the load it was waiting for
+      if (placeLoad === call) view.setPlace(placeShown ?? DEFAULT_PLACE);
+      return placeShown ?? DEFAULT_PLACE;
+    },
+    (fraction) => {
+      if (placeLoad !== call) return false;
+      call.fraction = fraction;
+      paintPlaces();
+      readiness();
+      return true;
+    },
+  ).then((shown) => {
     if (placeLoad !== call) return;
     placeLoad = null;
     placeShown = shown;
@@ -261,20 +301,109 @@ function showPlace(id) {
   });
 }
 
+// ---- the people at the table: chosen like the place, and shown live behind the setup card
+
+let peopleShown = null; // {near, far} at the table
+let peopleLoad = null; // {people, fraction, done}
+const peopleFailed = {}; // seat -> the id that would not load there
+const fellOut = (seat, id) => peopleFailed[seat] === id && peopleLoad?.people[seat] !== id;
+// what the setup screen asks for: a choice that would not load is left alone until it is tapped again
+const setupPeople = () => {
+  const chosen = chosenPeople();
+  return Object.fromEntries(SEATS.map((seat) => [seat, fellOut(seat, chosen[seat]) ? peopleShown[seat] : chosen[seat]]));
+};
+const faces = (seat) => $(`field-${seat}`).querySelector('.faces');
+
+function addFaces(row, group, chosen) {
+  for (const { id, name, thumb } of PEOPLE) {
+    const tile = document.createElement('label');
+    const input = Object.assign(document.createElement('input'), { type: 'radio', name: group, value: id, checked: id === chosen });
+    const picture = Object.assign(document.createElement('img'), { alt: '', width: 56, height: 56 });
+    picture.onerror = () => picture.remove(); // the name still says who
+    picture.src = thumb;
+    const face = document.createElement('span');
+    face.append(picture, name, document.createElement('small'));
+    tile.append(input, face);
+    row.append(tile);
+  }
+}
+for (const seat of SEATS) addFaces(faces(seat), seat, DEFAULT_PEOPLE[seat]);
+// the invitation has its own row: the guest says who they are before joining
+addFaces($('card-face').querySelector('.faces'), 'join', DEFAULT_PEOPLE.far);
+function chooseJoinFace({ target }) {
+  if (target.name !== 'join') return;
+  prefs.near = target.value;
+  prefs.picked = true;
+  savePrefs();
+  showPeople({ near: target.value, far: defaultFar(target.value) });
+}
+$('card-face').addEventListener('change', chooseJoinFace);
+$('card-face').addEventListener('click', chooseJoinFace); // tapping the one already lit is a choice too
+
+function paintPeople() {
+  for (const seat of SEATS) {
+    for (const tile of faces(seat).children) {
+      const id = tile.firstElementChild.value;
+      const loading = peopleLoad?.people[seat] === id && peopleShown?.[seat] !== id;
+      text(tile.querySelector('small'), loading ? `${Math.round(peopleLoad.fraction * 100)}%` : peopleFailed[seat] === id ? 'Did not load' : '');
+    }
+  }
+}
+
+// the latest call wins; a person who will not load leaves the one before, and a game can start
+function showPeople(people) {
+  if (!view) bootPeople = people;
+  if (!view || (!peopleLoad && samePair(people, peopleShown))) return Promise.resolve();
+  if (peopleLoad && samePair(people, peopleLoad.people)) return peopleLoad.done;
+  const call = (peopleLoad = { people, fraction: 0 });
+  const kept = () => peopleShown ?? DEFAULT_PEOPLE;
+  paintPeople();
+  readiness();
+  call.done = patiently(
+    (progress) => view.setPeople(people, progress),
+    () => {
+      if (peopleLoad === call) view.setPeople(kept());
+      return kept();
+    },
+    (fraction) => {
+      if (peopleLoad !== call) return false;
+      call.fraction = fraction;
+      paintPeople();
+      readiness();
+      return true;
+    },
+  ).then((shown) => {
+    if (peopleLoad !== call) return;
+    peopleLoad = null;
+    peopleShown = shown;
+    for (const seat of SEATS) peopleFailed[seat] = shown[seat] === people[seat] ? null : people[seat];
+    for (const id of new Set(Object.values(peopleFailed).filter(Boolean))) say(`${PEOPLE.find((person) => person.id === id).name} did not load`);
+    syncRadios();
+    paintPeople();
+    readiness();
+  });
+  return call.done;
+}
+
 // ---- play-fighting: rules in antics.js, never in the way of a chess action
 
 const nearSide = () => (S.mode === 'two' ? 'w' : S.seat);
-const personOf = (side) => PEOPLE.find((person) => person.id === (side === nearSide() ? S.people.near : S.people.far));
+// who is really in the seat: a face still on its way, or one that would not load, is not there yet
+const personOf = (side) => {
+  const at = peopleShown ?? S.people;
+  return PEOPLE.find((person) => person.id === (side === nearSide() ? at.near : at.far));
+};
 
 // what antics.js wants to know about the one who would strike
 function anticCtx(side) {
   const st = state();
+  const peer = S.online ? S.net.status().peerLook : null;
   return {
-    live: !S.over && !S.paused && !S.look && !!actor(st),
-    held: S.busy[side] > 0 || (actor(st) === side && !!(controls.selected || S.promotion)),
+    live: !S.over && !S.paused && !S.look && !!actor(st) && connected(),
+    held: !!S.hand || S.busy[side] > 0 || (actor(st) === side && !!(controls.selected || S.promotion)),
     pressing: S.auto?.side === side,
     on: prefs.antics,
-    peerOn: false, // strikes over the link are a later milestone
+    peerOn: !!(peer?.antics && peer.who),
     photo: !['w', 'b'].every((who) => personOf(who)?.photo === false),
     clockMs: st.clock[side],
     running: st.clock.running,
@@ -285,12 +414,46 @@ function anticCtx(side) {
 
 function strike(side, kind = 'slap') {
   const ctx = anticCtx(side);
-  if (!S.antics.may(side, ctx).ok || !view.antic(side, kind)) return;
+  if (!S.antics.may(side, ctx).ok) return;
+  // online the host rules on it, and both screens play what it announces
+  if (S.online) return void S.net.antic(kind);
+  if (!view.antic(side, kind)) return;
   S.antics.strike(side, kind, ctx);
   S.dirty = true;
 }
-// the button and S act for the person whose eyes the player sees through
-const myStrike = () => { if (S?.atTable) strike(S.viewSide); };
+// A strike the host announced. A hand still busy on this screen gets a moment to come free, then the
+// strike is let go; nothing is kept for later.
+function showStrike(side, kind) {
+  // the host has judged it: this only starts the cooldown on the buttons here
+  S.antics.strike(side, kind, { live: true, on: true, peerOn: true, photo: false, mode: S.mode });
+  const session = S;
+  const { round } = S;
+  const until = now() + 1500;
+  const attempt = () => {
+    if (session !== S || S.round !== round || S.over || !connected()) return;
+    if (!view.antic(side, kind) && now() < until) setTimeout(attempt, 100);
+  };
+  attempt();
+  S.dirty = true;
+}
+// The other player's face, as told over the link. It loads beside the game: nothing waits for it.
+function onLook() {
+  const theirs = S.net.status().peerLook;
+  let { near } = S.people;
+  if (S.freshFace && theirs) {
+    S.freshFace = false;
+    // a guest who picked nobody does not sit down as the host's twin
+    if (theirs.who === near && state().phase === 'setup') {
+      near = defaultFar(near);
+      S.net.setLook({ who: near });
+    }
+  }
+  S.people = { near, far: theirs?.who ?? defaultFar(near) };
+  showPeople(S.people);
+  S.dirty = true;
+}
+// the buttons, S and P act for the person whose eyes the player sees through
+const myStrike = (kind) => { if (S?.atTable) strike(S.viewSide, kind); };
 
 function botAntics() {
   if (S.mode !== 'bot' || S.botStrike) return;
@@ -303,6 +466,28 @@ function botAntics() {
     S.botStrike = null;
     strike(bot, idea.kind); // the rules are asked again: a move since then stops it
   }, idea.delay);
+}
+
+// ---- the offered hand
+// The offer can stay open in the rules after the hand is taken back (the offerer moved on), so the hand
+// that is out (S.hand) is kept apart from the offer.
+
+function offerHand() {
+  if (!S?.atTable || S.hand || S.paused || S.look || S.over || !view.offerHand) return;
+  const side = state().offer;
+  if (!side) return;
+  S.hand = side;
+  S.net?.handOut(true);
+  view.offerHand(side);
+}
+// 'accept', 'decline' or, however else the offer ends, 'lapse'
+function dropHand(how = 'lapse') {
+  if (!S?.hand) return;
+  S.hand = null;
+  S.net?.handOut(false);
+  // over a link both screens must show the same refusal, so their setting counts too
+  const theirs = !S.online || !!S.net.status().peerLook?.antics;
+  return view.answerHand?.(how, { swat: prefs.antics && theirs && !reducedMotion }); // ms until a swat lands
 }
 
 // ---- reading the session
@@ -395,12 +580,17 @@ function handle(events = []) {
   for (const event of events) {
     if (session !== S) return;
     if (event.type === 'status') { onStatus(); continue; }
+    if (event.type === 'look') { onLook(); continue; }
     if (!S.atTable) continue;
+    if (event.type === 'antic') { showStrike(event.side, event.kind); continue; }
     const mover = event.side;
     if (event.type === 'move') {
       S.mated = !!event.mate;
       S.fast = state().clock[mover] < 20000;
     }
+    // before the view plays it: a hand that is out has to be free to move, or to be clasped
+    if (event.type === 'move') dropHand();
+    else if (event.type === 'over') dropHand(event.result.reason === 'agreement' ? 'accept' : 'lapse');
     const done = Promise.resolve(view.play(event, { fast: event.type === 'move' && S.fast }));
     if (event.type === 'move' || event.type === 'press') {
       session.busy[mover] += 1;
@@ -424,12 +614,19 @@ function handle(events = []) {
       if (S.mode === 'two' && prefs.turn) turnView(other(mover));
     } else if (event.type === 'offer') {
       say(`${playerName(mover)} offered a draw`);
+      offerHand();
       if (S.mode === 'bot' && mover === S.seat) {
         const bot = other(S.seat);
         botReady.then((engine) => { if (session === S) engine.offered(S.game, bot, (action) => act(bot, action)); });
       }
     } else if (event.type === 'answer') {
       flash(event.yes ? 'Draw agreed' : 'Draw declined');
+      // a yes ends the game, and the hand is clasped there; a no brushes it away, if it is still out
+      if (!event.yes && S.hand) {
+        S.refusal = mover;
+        // with no contact to come (play-fighting off, a busy hand, a photo face) the huh goes at once
+        if (!dropHand('decline')) audio.contact({ kind: 'huh', voice: personOf(mover).voice, position: { x: 0 } });
+      }
     } else if (event.type === 'over') {
       finish(event.result);
     } else if (event.type === 'low') {
@@ -519,7 +716,9 @@ function lookAt(ply) {
     S.showCursor = false;
   }
   S.look = to === count ? null : { ply: to, ...positionAt(st.history, to) };
+  if (S.look) { dropHand(); disarm(); }
   showPosition(S.look ?? st);
+  if (!S.look) offerHand();
   audio.contact({ kind: 'place', piece: 'p', soft: true });
   say(S.look ? lookLabel(st) : `Back to the game, ${st.history.at(-1)} played last`);
   mark();
@@ -533,7 +732,7 @@ function backToGame() {
 $('prev').onclick = () => { audio.unlock(); lookStep(-1); };
 $('next').onclick = () => { audio.unlock(); lookStep(1); };
 // a held Enter is one press: a button that goes dead hands focus on, and the repeats would step straight back
-$('browse').addEventListener('keydown', (event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); });
+for (const id of ['browse', 'ends']) $(id).addEventListener('keydown', (event) => { if (event.repeat && event.key === 'Enter') event.preventDefault(); });
 $('live').onclick = () => { backToGame(); focusTable(); };
 
 // ---- selection, marks and moving
@@ -854,6 +1053,7 @@ document.addEventListener('keydown', (event) => {
   }
   else if (event.key === ' ') { audio.unlock(); if (!event.repeat) pressClock(event.timeStamp); }
   else if (event.key.toLowerCase() === 's') { audio.unlock(); if (!event.repeat) myStrike(); }
+  else if (event.key.toLowerCase() === 'p') { audio.unlock(); if (!event.repeat) myStrike('punch'); }
   else return;
   event.preventDefault();
 });
@@ -948,12 +1148,18 @@ function updateHud(st) {
   $('press').classList.toggle('nudge', now() - S.unpressedAt > 3000);
   set($('claim'), 'hidden', !(side && st.claimable));
   const live = !S.over && st.phase !== 'over';
-  set($('offer'), 'disabled', !live || !side || !!st.offer);
-  set($('resign'), 'disabled', !live || !connected() || !!S.paused);
+  if (S.hand && st.offer !== S.hand) dropHand(); // the offer went with no event to say so
+  updateEnds(st, live, side);
 
   const slap = S.antics.may(S.viewSide, anticCtx(S.viewSide));
-  set($('slap'), 'hidden', !live || ['off', 'peer-off', 'photo'].includes(slap.reason));
+  set($('slap'), 'hidden', !live || ['off', 'photo'].includes(slap.reason));
   set($('slap'), 'disabled', !slap.ok);
+  set($('punch'), 'hidden', $('slap').hidden);
+  set($('punch'), 'disabled', !slap.ok);
+  // online the other player's no is said under the buttons, not left to be guessed
+  const refused = slap.reason === 'peer-off' && !$('slap').hidden && connected();
+  set($('antic-why'), 'hidden', !refused);
+  if (refused) text($('antic-why'), S.net.status().peerLook?.who ? 'Your opponent has play-fighting off' : 'Your opponent\u2019s page cannot play-fight');
 
   const waiting = st.phase === 'think' && st.clock.running && !mine(st.clock.running) ? st.clock.running : null;
   if (waiting !== S.thinking) {
@@ -1018,6 +1224,26 @@ function updateHud(st) {
   } else if (!noticeKey.startsWith('The display')) notice(null);
 }
 
+// Draw and Resign, on the table
+function updateEnds(st, live, side) {
+  set($('ends'), 'hidden', !live);
+  if (!live) return;
+  const who = menuSide() ?? S.viewSide;
+  const offered = st.offer === who || !!(S.online ? S.net.snapshot().state : S.game.snapshot(now())).offered?.[who];
+  const why = S.look ? 'You are looking back at an earlier position'
+    : S.paused ? 'The game is paused'
+      : !connected() ? 'Not connected'
+        : st.offer && st.offer !== who ? 'Answer the offer first'
+          : offered ? 'Draw offered. You may offer again after the next clock press'
+            : !side ? 'You can offer on your own turn' : '';
+  text($('offer'), offered ? 'Draw offered' : 'Draw');
+  set($('offer'), 'disabled', !!why);
+  set($('offer'), 'title', why);
+  set($('resign'), 'disabled', !!S.look || !!S.paused || !connected());
+  // armed for one side, it must not go off for the other
+  if (armed && menuSide() !== armedSide) disarm();
+}
+
 function turnView(side) {
   S.viewSide = side;
   S.cursor = side === 'w' ? 'e2' : 'e7';
@@ -1039,6 +1265,8 @@ $('menu-button').onclick = () => {
 };
 
 let armed = 0;
+let armedSide = null;
+let armedAt = 0;
 function disarm() {
   clearTimeout(armed);
   armed = 0;
@@ -1052,11 +1280,15 @@ $('resign').onclick = () => {
   const side = menuSide();
   if (!side) return;
   if (!armed) {
+    armedSide = side;
+    armedAt = performance.now();
     $('resign').classList.add('armed');
     text($('resign'), S.mode === 'two' ? `Tap again: ${NAMES[side]} resigns` : 'Tap again to resign');
     armed = setTimeout(disarm, 3000);
     return;
   }
+  // the second half of a double click is not a second thought
+  if (side !== armedSide || performance.now() - armedAt < 500) return;
   closeMenu();
   act(side, { type: 'resign' });
   focusTable();
@@ -1103,6 +1335,7 @@ for (const box of document.querySelectorAll('[data-pref]')) {
       else cancelAuto();
     }
     if (name === 'background') audio.unlock();
+    if (name === 'antics') S?.net?.setLook({ antics: prefs.antics });
     if (name === 'turn') {
       syncRadios();
       if (prefs.turn && S?.atTable) turnView(actor(state()) ?? S.viewSide);
@@ -1113,6 +1346,11 @@ for (const box of document.querySelectorAll('[data-pref]')) {
 $('slap').onclick = () => {
   audio.unlock();
   myStrike();
+  focusTable();
+};
+$('punch').onclick = () => {
+  audio.unlock();
+  myStrike('punch');
   focusTable();
 };
 
@@ -1190,6 +1428,7 @@ function dispose() {
   intent += 1;
   if (!S) return;
   cancelAuto();
+  dropHand();
   clearTimeout(S.resultTimer);
   clearTimeout(S.botStrike);
   audio.gameOver(false);
@@ -1218,7 +1457,7 @@ function open(session) {
   const seat = session.seat ?? 'w';
   S = {
     viewSide: seat, cursor: seat === 'w' ? 'e2' : 'e7', auto: null, look: null,
-    place: placeShown ?? DEFAULT_PLACE, people: DEFAULT_PEOPLE,
+    place: placeShown ?? DEFAULT_PLACE, people: peopleShown ?? DEFAULT_PEOPLE,
     busy: { w: 0, b: 0 }, antics: createAntics({ now, random: Math.random }),
     ...session,
   };
@@ -1240,6 +1479,7 @@ function showTable() {
   view.setMode(prefs.spectator ? 'spectator' : 'fpp');
   focusTable();
   sayFallback();
+  offerHand(); // a saved game may have been left with one open
   mark();
   refresh();
 }
@@ -1267,6 +1507,7 @@ function pause(why = '') {
   handle(S.game.pause(now()));
   if (S.over) return; // the flag had already fallen
   S.paused = true;
+  dropHand();
   const st = state();
   view.sync(st.board, st.captured); // settles the hands, which calls off a slap in flight
   save();
@@ -1290,6 +1531,7 @@ function resume() {
   document.body.classList.remove('paused');
   audio.gameOver(false);
   S.game.resume(now());
+  offerHand();
   driveBot();
   // the bot's answer to a draw offer was called off with its thinking
   const session = S;
@@ -1342,7 +1584,7 @@ function offerSaved(saved) {
   if (saved?.v !== 1) return;
   if (saved.mode === 'bot' || saved.mode === 'two') return offerResume(saved);
   card('rejoin', { title: 'Back to your game', body: 'Reconnecting.', actions: [['Cancel', leave]] });
-  connect(saved.mode, { gameId: saved.gameId, token: saved.token, restore: saved.snapshot });
+  connect(saved.mode, { gameId: saved.gameId, token: saved.token, restore: saved.snapshot, people: saved.people });
 }
 
 function offerResume(saved) {
@@ -1351,6 +1593,7 @@ function offerResume(saved) {
   viewReady.then((ready) => {
     if (!ready || mine !== intent) return;
     showPlace(placeId(saved.place));
+    showPeople(pairOf(saved.people));
     try {
       const at = createGame({ minutes: saved.minutes, inc: saved.inc, now: now(), restore: saved.snapshot }).state(now());
       view.reset({ board: at.board, captured: at.captured, human: saved.mode === 'two' ? null : saved.seat });
@@ -1366,7 +1609,7 @@ function offerResume(saved) {
         el.disabled = true;
         const mine = ++intent;
         if (!(await viewReady) || mine !== intent) return;
-        await showPlace(placeId(saved.place));
+        await Promise.all([showPlace(placeId(saved.place)), showPeople(pairOf(saved.people))]);
         if (mine !== intent) return;
         try {
           const game = createGame({ minutes: saved.minutes, inc: saved.inc, now: now(), restore: saved.snapshot });
@@ -1395,6 +1638,7 @@ function showSetup() {
   $('setup').hidden = false;
   if (view) showStart();
   showPlace(setupPlace());
+  showPeople(setupPeople());
   syncRadios();
   if (prefs.opponent === 'bot') loadBot();
   readiness();
@@ -1412,7 +1656,7 @@ const loadPeer = () => new Promise((resolve, reject) => {
   document.head.append(script);
 });
 
-async function connect(role, { gameId, terms, token, restore }) {
+async function connect(role, { gameId, terms, token, restore, people }) {
   const mine = ++intent;
   if (!(await viewReady) || mine !== intent) return;
   await showPlace(DEFAULT_PLACE);
@@ -1420,7 +1664,12 @@ async function connect(role, { gameId, terms, token, restore }) {
   if (mine !== intent) return;
   const id = gameId ?? net.newGameId();
   const secret = role === 'guest' ? token ?? net.newGameId() : undefined;
-  open({ mode: role, online: true, gameId: id, token: secret, link: net.linkFor(id, location.href), stage: 'waiting' });
+  // my face goes with me; across the table the one last heard of, or the usual one until it is
+  let near = people ? pairOf(people).near : role === 'guest' ? joinFace() : pairOf(prefs).near;
+  if (fellOut('near', near)) near = peopleShown.near;
+  const seats = pairOf({ near, far: people?.far ?? defaultFar(near) });
+  showPeople(seats); // not awaited: no one waits at the clock for a face
+  open({ mode: role, online: true, gameId: id, token: secret, link: net.linkFor(id, location.href), stage: 'waiting', people: seats, freshFace: role === 'guest' && !restore && !picked() });
   const session = S;
   const options = {
     transport: net.createPeerTransport({ role, gameId: id, loadPeer }),
@@ -1428,6 +1677,7 @@ async function connect(role, { gameId, terms, token, restore }) {
     timers: { setTimeout: (...args) => window.setTimeout(...args), clearTimeout: (timer) => window.clearTimeout(timer) },
     onUpdate: (events) => { if (S === session) handle(events); },
     restore,
+    look: { who: near, antics: prefs.antics },
   };
   S.net = role === 'host' ? protocol.createHost({ ...options, terms }) : protocol.createGuest({ ...options, token: secret });
   onStatus();
@@ -1535,6 +1785,7 @@ function newRound() {
   clearTimeout(S.resultTimer);
   if ($('result').open) $('result').close();
   apply(controls.reset(true));
+  S.round = (S.round ?? 0) + 1;
   Object.assign(S, { over: null, mated: false, rematching: false, viewSide: S.seat, cursor: S.seat === 'w' ? 'e2' : 'e7' });
   view.lowTime('w', false);
   view.lowTime('b', false);
@@ -1544,16 +1795,27 @@ function newRound() {
 
 // ---- setup screen
 
+// the face that is lit is in view in its row
+function showLit(row) {
+  const tile = row.querySelector(':checked')?.parentElement;
+  if (tile && row.clientWidth && (tile.offsetLeft < row.scrollLeft || tile.offsetLeft + tile.offsetWidth > row.scrollLeft + row.clientWidth)) row.scrollLeft = tile.offsetLeft - (row.clientWidth - tile.offsetWidth) / 2;
+}
+
 function syncRadios() {
-  for (const name of ['opponent', 'side', 'minutes', 'inc', 'place']) {
-    // the tile lit is the place on screen, which is not the choice when the choice did not load
-    const value = name === 'place' && fellBack(prefs.place) ? placeShown : prefs[name];
+  for (const name of ['opponent', 'side', 'minutes', 'inc', 'place', ...SEATS]) {
+    // the tile lit is what is on screen, which is not the choice when the choice did not load
+    const value = name === 'place' && fellBack(prefs.place) ? placeShown : SEATS.includes(name) && fellOut(name, prefs[name]) ? peopleShown[name] : prefs[name];
     const input = document.querySelector(`input[name="${name}"][value="${CSS.escape(String(value))}"]`);
     if (input) input.checked = true;
     else prefs[name] = document.querySelector(`input[name="${name}"]:checked`).value;
   }
   $('field-side').hidden = prefs.opponent === 'two';
   $('field-place').hidden = prefs.opponent === 'link';
+  for (const seat of SEATS) {
+    $(`field-${seat}`).hidden = seat === 'far' && prefs.opponent === 'link';
+    text($(`field-${seat}`).querySelector('legend'), prefs.opponent === 'two' ? (seat === 'near' ? 'White' : 'Black') : seat === 'near' ? 'You' : 'Opponent');
+    showLit(faces(seat));
+  }
   $('ip-note').hidden = prefs.opponent !== 'link';
   $('field-turn').hidden = prefs.opponent !== 'two';
   text($('opponent-hint'), prefs.opponent === 'link' ? 'You get a link to send. Your friend opens it on their own device.'
@@ -1563,9 +1825,11 @@ function syncRadios() {
 $('setup').addEventListener('change', (event) => {
   if (!event.target.name) return;
   prefs[event.target.name] = event.target.value;
+  if (event.target.name === 'near') prefs.picked = true;
   savePrefs();
   intent += 1; // a link still being made was for the choices as they were
   showPlace(event.target.name === 'place' ? chosenPlace() : setupPlace());
+  showPeople(SEATS.includes(event.target.name) ? chosenPeople() : setupPeople()); // tapping one that failed tries again
   syncRadios();
   if (prefs.opponent === 'bot') loadBot();
   readiness();
@@ -1577,6 +1841,24 @@ $('places').addEventListener('click', ({ target }) => {
   if (placeFailed === prefs.place) { prefs.place = placeShown; savePrefs(); }
   audio.setPlace(placeShown); // a sound that would not load is tried again
 });
+
+// tapping the face already lit is a choice too: it may be standing in for one that did not load
+for (const seat of SEATS) {
+  faces(seat).addEventListener('click', ({ target }) => {
+    if (target.name === 'near' && !prefs.picked) { prefs.picked = true; savePrefs(); }
+    if (target.name !== seat || target.value !== peopleShown?.[seat] || peopleFailed[seat] !== prefs[seat]) return;
+    prefs[seat] = target.value;
+    peopleFailed[seat] = null;
+    savePrefs();
+    paintPeople();
+  });
+}
+
+// a card longer than the window says so
+const moreBelow = () => $('setup').classList.toggle('more', $('setup').scrollHeight - $('setup').scrollTop - $('setup').clientHeight > 4);
+$('setup').addEventListener('scroll', moreBelow, { passive: true });
+const grown = new ResizeObserver(moreBelow);
+for (const part of [$('setup'), ...$('setup').querySelectorAll(':scope > *, .pair > *')]) grown.observe(part);
 
 $('setup').onsubmit = (event) => {
   event.preventDefault();
@@ -1624,6 +1906,11 @@ function invite(gameId, asked = false) {
       }],
     ],
   });
+  const face = joinFace();
+  $('card-face').hidden = false;
+  $('card-face').querySelector(`input[value="${face}"]`).checked = true;
+  showLit($('card-face').querySelector('.faces'));
+  showPeople({ near: face, far: defaultFar(face) });
 }
 
 // a challenge link pasted into a tab that already has the game open

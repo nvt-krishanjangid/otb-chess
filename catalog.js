@@ -70,23 +70,28 @@ export const PLACES = [
 
 export const DEFAULT_PEOPLE = { near: 'dark_suit', far: 'tweed_jacket' };
 
+// `file` names assets/<file>.glb and .low.glb. `voice` picks the recorded "aah" and "huh". `face` nudges the
+// face bones into a calm expression (metres; lid in radians), `rest` is where the hands lie, and `cut` is
+// how far down from each shoulder the arm starts in that person's own eyes (metres, default 0.1).
+const WOMAN = { lips: 0.0021, smile: 0.0017, brow: 0.0007, lid: 0.06 };
+const MAN = { lips: 0.0028, smile: 0.0003, lid: 0.045 };
+const REST = { x: 0.215, z: 0.458 };
+
 export const PEOPLE = [
-  {
-    id: 'dark_suit',
-    name: 'Dark suit',
-    file: 'f',
-    sleeves: 'long',
-    hair: 'fuzz', // a smooth scalp that needs some air at its edge
-    skin: { lift: 0.7 },
-    photo: false,
-  },
-  {
-    id: 'tweed_jacket',
-    name: 'Tweed jacket',
-    file: 'm',
-    sleeves: 'long',
-    hair: 'cards',
-    skin: { lift: 1.4, grey: 0.88, tint: [0.97, 0.95, 0.89], roughness: 0.85, specular: 0.75 },
-    photo: false,
-  },
+  { id: 'dark_suit', name: 'Dark suit', file: 'f', voice: 'f', thumb: 'assets/people/dark_suit.jpg', sleeves: 'long', hair: 'fuzz',
+    face: WOMAN, rest: REST, glint: 1.4, skin: { lift: 0.7, shade: 0.55 }, photo: false },
+  { id: 'teal_top', name: 'Teal T-shirt', file: 'teal_top', voice: 'f', thumb: 'assets/people/teal_top.jpg', sleeves: 'bare', hair: 'solid',
+    face: WOMAN, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, photo: false },
+  { id: 'grey_blouse', name: 'Grey blouse', file: 'grey_blouse', voice: 'f', thumb: 'assets/people/grey_blouse.jpg', sleeves: 'long', hair: 'solid',
+    face: { ...WOMAN, lips: 0.0032, smile: 0.002 }, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, photo: false },
+  { id: 'brown_knit', name: 'Brown knit', file: 'brown_knit', voice: 'f', thumb: 'assets/people/brown_knit.jpg', sleeves: 'long', hair: 'solid fuzz',
+    face: WOMAN, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, photo: false },
+  { id: 'tweed_jacket', name: 'Tweed jacket', file: 'm', voice: 'm', thumb: 'assets/people/tweed_jacket.jpg', sleeves: 'long', hair: 'cards',
+    face: MAN, rest: REST, glint: 1.4, skin: { lift: 1.4, grey: 0.88, tint: [0.97, 0.95, 0.89], roughness: 0.85, specular: 0.75, shade: 0.55 }, cut: 0.2, photo: false },
+  { id: 'blue_shirt', name: 'Blue shirt', file: 'blue_shirt', voice: 'm', thumb: 'assets/people/blue_shirt.jpg', sleeves: 'bare', hair: 'solid',
+    face: MAN, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, cut: 0.2, photo: false },
+  { id: 'denim', name: 'Denim jacket', file: 'denim', voice: 'm', thumb: 'assets/people/denim.jpg', sleeves: 'long', hair: 'cards',
+    face: { ...MAN, lips: 0.0036 }, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, cut: 0.2, photo: false },
+  { id: 'hoodie', name: 'Hoodie', file: 'hoodie', voice: 'm', thumb: 'assets/people/hoodie.jpg', sleeves: 'long', hair: 'cards',
+    face: MAN, rest: REST, glint: 1.4, skin: { lift: 1.0, roughness: 0.85, specular: 0.75, matte: true, shade: 0.55 }, cut: 0.2, photo: false },
 ];

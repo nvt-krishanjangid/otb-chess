@@ -11,4 +11,7 @@ hall-room.m4a: 138259 by Hupguy. hall-people.m4a: 708407 by Group39.
 park-birds.m4a: 234315 by nick121087. park-air.m4a: 818189 by Ultra-Edward.
 
 Play-fighting, Freesound, CC0 1.0, trimmed:
-slap-1.wav: 368298 by radioactive_blueberry. oh-f.wav: 242692 by Reitanna. oh-m.wav: 436108 by DrFortyseven.
+slap-1.wav: 368298 by radioactive_blueberry.
+punch-1.wav: 390462 by Huminaatio ("Punch in the face").
+aah-f.wav: 874431 by Sadiquecat ("Aie"). aah-m.wav: 743351 by qubodup ("Short Oww").
+huh-f.wav: 874405 by Sadiquecat ("Non"). huh-m.wav: 341489 by Rocotilos ("Angry Grunt").

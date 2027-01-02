@@ -15,7 +15,7 @@
 </head>
 <body>
 <canvas id="table" tabindex="0" role="application"
-  aria-label="Chess table. Left and Right step through the moves, Home and End go to the first and the latest. Up, Down or Enter show the square cursor: the arrow keys then move it, Enter picks up and puts down a piece, Escape hides it. Space presses the clock, S slaps. K pauses a game against the bot or at this device; K or Escape resumes it."
+  aria-label="Chess table. Left and Right step through the moves, Home and End go to the first and the latest. Up, Down or Enter show the square cursor: the arrow keys then move it, Enter picks up and puts down a piece, Escape hides it. Space presses the clock, S slaps, P punches. K pauses a game against the bot or at this device; K or Escape resumes it."
   aria-describedby="status"></canvas>
 <div class="vignette" aria-hidden="true"></div>
 
@@ -26,6 +26,8 @@
   </dl>
   <button type="button" id="menu-button" aria-expanded="false" aria-controls="menu">Menu</button>
   <button type="button" id="slap" aria-keyshortcuts="S" hidden>Slap</button>
+  <button type="button" id="punch" aria-keyshortcuts="P" hidden>Punch</button>
+  <p id="antic-why" hidden></p>
   <button type="button" id="pause" aria-keyshortcuts="K" hidden>Pause</button>
   <section id="menu" class="card" aria-label="Game menu" hidden>
     <h2>Moves</h2>
@@ -39,10 +41,6 @@
     <p class="note">Left and Right arrows, or the arrow buttons, step back through the moves.</p>
     <p class="note">Drag up on the table or room to look from above, down to sit back. Side view is separate.</p>
     <button type="button" id="menu-pause" aria-keyshortcuts="K" hidden>Pause game</button>
-    <div class="row">
-      <button type="button" id="offer">Offer draw</button>
-      <button type="button" id="resign">Resign</button>
-    </div>
   </section>
   <div id="browse" role="group" aria-label="Move history" hidden>
     <div class="row">
@@ -57,6 +55,10 @@
     <div class="row"></div>
   </div>
   <div class="foot">
+    <div id="ends" role="group" aria-label="End the game">
+      <button type="button" id="offer">Draw</button>
+      <button type="button" id="resign">Resign</button>
+    </div>
     <p id="status"></p>
     <div class="row">
       <button type="button" id="claim" hidden>Claim draw</button>
@@ -74,7 +76,6 @@
       <label><input type="radio" name="opponent" value="two"><span>Both sides<small>same screen</small></span></label>
     </div>
     <p class="note" id="opponent-hint" aria-live="polite"></p>
-    <label class="switch" id="field-turn"><input type="checkbox" data-pref="turn" checked> Turn the view to the player to move</label>
   </fieldset>
   <fieldset id="field-side"><legend>Your side</legend>
     <div class="seg">
@@ -83,6 +84,7 @@
       <label><input type="radio" name="side" value="random"><span>Random</span></label>
     </div>
   </fieldset>
+  <div class="pair">
   <fieldset><legend>Minutes each</legend>
     <div class="seg">
       <label><input type="radio" name="minutes" value="3"><span>3</span></label>
@@ -98,8 +100,14 @@
       <label><input type="radio" name="inc" value="5"><span>+5</span></label>
     </div>
   </fieldset>
+  </div>
   <fieldset id="field-place"><legend>Where</legend><div class="seg" id="places"></div></fieldset>
+  <fieldset id="field-near"><legend>You</legend><div class="faces"></div></fieldset>
+  <fieldset id="field-far"><legend>Opponent</legend><div class="faces"></div></fieldset>
+  <div class="pair switches">
+    <label class="switch" id="field-turn"><input type="checkbox" data-pref="turn" checked> Turn the view to the player to move</label>
   <label class="switch"><input type="checkbox" data-pref="autoPress"> Automatic clock press</label>
+  </div>
   <p class="note" id="ip-note" hidden>The other player and the connection servers (PeerJS, Google) can see your IP address, and play may be relayed.</p>
   <button type="submit" id="start" class="primary" disabled>Setting the table</button>
   <progress id="progress" max="1" value="0" aria-label="Loading the table"></progress>
@@ -116,6 +124,7 @@
     <label for="link">Send this link to your opponent</label>
     <input id="link" readonly>
   </div>
+  <fieldset id="card-face" hidden><legend>You</legend><div class="faces"></div></fieldset>
   <p class="note" id="card-note"></p>
   <div class="row" id="card-actions"></div>
 </section>
